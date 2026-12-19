@@ -156,6 +156,7 @@ async function snapshotEnv(fubeiOverrides = {}, configKey = 'watcher-snapshot-co
       fubei_receipt: {
         watcher_username: 'fubei-user',
         watcher_password: 'fubei-password',
+        fubei_login_session: '{"access_token":"fubei-session-token"}',
         receipt_terminal_no: 'terminal-1',
         receipt_qrcode_image: `data:image/png;base64,${'B'.repeat(150_000)}`,
         ...fubeiOverrides,

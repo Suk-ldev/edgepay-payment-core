@@ -7,6 +7,7 @@
  */
 
 import { md5Hex } from '../../epay-v1.js';
+import { solveAcwChallenge } from './gateway-site.js';
 import {
   BROWSER_USER_AGENT, CookieJar, fetchWithTimeout, formatShanghai, jsonResponse, safeText,
 } from './shared.js';
@@ -39,15 +40,35 @@ class FubeiGatewayError extends Error {
 }
 
 export class FubeiReceiptClient {
-  /** session 是上次存下来的 {token, uid, cookies, store_id}，没有就首次调用时登录。 */
+  /**
+   * session 是上次存下来的 {token, uid, cookies, store_id}，没有就首次调用时登录。
+   * config.fubei_login_session 是后台粘贴的浏览器会话（{"access_token":"...","uid":..}）：
+   * 新版登录强制滑块、无头环境过不了，有粘贴会话时直接用它，不做账密登录。
+   */
   constructor(config, session = {}, fetchImpl = null) {
     if (!config.watcher_username || !config.watcher_password) throw new Error('付呗账号或密码未配置');
     this.username = String(config.watcher_username);
     this.password = String(config.watcher_password);
     this.configuredStoreId = String(config.receipt_account_no ?? '').trim();
     this.baseUrl = String(config.fubei_receipt_base_url ?? DEFAULT_RECEIPT_BASE_URL).replace(/\/+$/u, '');
-    this.token = String(session?.token ?? '');
-    this.uid = session?.uid ?? null;
+    let pastedToken = '';
+    let pastedUid = null;
+    if (config.fubei_login_session) {
+      try {
+        const parsed = JSON.parse(String(config.fubei_login_session));
+        pastedToken = String(parsed?.access_token ?? '').trim();
+        pastedUid = parsed?.uid ?? null;
+      } catch { /* 不是合法 JSON 时按没有粘贴处理，走原登录路径并报出明确错误 */ }
+    }
+    if (pastedToken) {
+      this.token = pastedToken;
+      this.uid = pastedUid;
+      this.pastedSession = true;
+    } else {
+      this.token = String(session?.token ?? '');
+      this.uid = session?.uid ?? null;
+      this.pastedSession = false;
+    }
     this.storeId = String(session?.store_id ?? '');
     this.jar = new CookieJar(session?.cookies);
     this.fetchImpl = fetchImpl;
@@ -82,13 +103,31 @@ export class FubeiReceiptClient {
     if (this.token) headers['access-token'] = this.token;
     const cookie = this.jar.header();
     if (cookie) headers.cookie = cookie;
-    const response = await fetchWithTimeout(
+    let response = await fetchWithTimeout(
       `${this.baseUrl}/api/gateway`,
       { method: 'POST', headers, body: body.toString() },
       this.fetchImpl,
     );
+    // b 站前置阿里云 WAF：首次请求拿到的是 200 的 JS 挑战页（不是业务 JSON）。
+    // 解出 acw_sc__v2 原样重放一次；cookie 进罐子，后续请求直接带上不再被挑战。
+    let text = await response.text();
+    if (response.ok && String(response.headers.get('content-type') ?? '').includes('text/html')) {
+      const solved = solveAcwChallenge(text);
+      if (solved) {
+        headers.cookie = this.jar.header() ? `${this.jar.header()}; ${solved}` : solved;
+        response = await fetchWithTimeout(
+          `${this.baseUrl}/api/gateway`,
+          { method: 'POST', headers, body: body.toString() },
+          this.fetchImpl,
+        );
+        text = await response.text();
+      }
+    }
     this.jar.absorb(response);
-    const result = await jsonResponse(response, `付呗收款单接口 ${method}`);
+    let result;
+    try { result = JSON.parse(text); } catch {
+      throw new Error(`付呗收款单接口 ${method} 返回的不是 JSON：${safeText(text, 80)}`);
+    }
     if (result?.success !== true) throw new FubeiGatewayError(method, result);
     return result.data ?? {};
   }
@@ -117,13 +156,23 @@ export class FubeiReceiptClient {
    * 调一个需要登录的接口。只有 1003（会话失效）才重登重试一次——
    * 建单不是幂等的，别的业务错误重试只会多建一张单。
    * payload 传函数，因为重登后 uid 才可能有值。
+   * 用了粘贴会话（pastedSession）时不重登：新版登录强制滑块，账密登录必然失败，
+   * 会话失效要人重新粘贴，报清楚就好。
    */
   async call(method, payload) {
-    if (!this.token) await this.login();
+    if (!this.token) {
+      if (this.pastedSession) {
+        throw new Error('付呗登录会话为空或已失效：请在插件配置里重新获取并粘贴登录会话');
+      }
+      await this.login();
+    }
     try {
       return await this.post(method, payload());
     } catch (error) {
       if (error?.code !== SESSION_EXPIRED_CODE) throw error;
+      if (this.pastedSession) {
+        throw new Error('付呗登录会话已失效：请在插件配置里重新获取并粘贴登录会话');
+      }
       await this.login();
       return this.post(method, payload());
     }

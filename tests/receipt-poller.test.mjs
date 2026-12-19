@@ -9,7 +9,7 @@ if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
-test('Worker 付呗查询沿用 watcher 的时间窗、终端与成功流水过滤', async () => {
+test('Worker 付呗查询走 b 站 uni 网关，按时间窗、终端与成功流水过滤', async () => {
   const now = Date.parse('2026-07-27T14:05:00Z') / 1_000;
   const orders = [{
     created_at: '2026-07-27T13:50:00.000Z',
@@ -17,34 +17,48 @@ test('Worker 付呗查询沿用 watcher 的时间窗、终端与成功流水过�
   }];
   const query = buildWorkerFubeiQuery(orders, now);
   assert.equal(query.window.start, Date.parse('2026-07-27T13:45:00.000Z') / 1_000);
-  assert.equal(new URLSearchParams(query.body).get('length'), '100');
+  assert.equal(query.window.end, now + 60);
 
-  let cookieHeader = '';
+  let accessTokenSeen = '';
+  let signatureSeen = '';
+  let authRefreshed = false;
   const result = await queryWorkerFubei({
     config: {
-      watcher_username: 'account',
-      watcher_password: 'password',
       receipt_terminal_no: 'TERMINAL-1',
     },
     orders,
-  }, { cookies: [['sid', 'existing']] }, async (_url, options) => {
-    cookieHeader = String(options.headers.cookie ?? '');
-    return new Response(JSON.stringify({
-      status: 'ok',
-      data: [{
-        order_sn: 'FB-1',
-        pay_type: 1,
-        order_sumprice: '0.01',
-        device_no: 'TERMINAL-1',
-        pay_time: now,
-        pay_status: '1',
-        type: '1',
-      }],
-    }), { headers: { 'content-type': 'application/json', 'set-cookie': 'sid=renewed; Path=/' } });
+  }, { uni: { access_token: 'login-token', auth_token: 'stale-auth', auth_expiration: Math.floor(now) - 10 } }, async (_url, options) => {
+    const headers = options.headers ?? {};
+    accessTokenSeen = String(headers['Access-Token'] ?? '');
+    signatureSeen = String(headers.Signature ?? '');
+    if (!authRefreshed) {
+      // authToken 已过期：先走 fubei.generalgw.auth 换新。
+      authRefreshed = true;
+      return Response.json({
+        success: true,
+        data: { authToken: 'fresh-auth', expirationTime: Math.floor(now) + 3600 },
+      });
+    }
+    return Response.json({
+      success: true,
+      data: {
+        list: [{
+          order_sn: 'FB-1',
+          pay_type: 1,
+          order_sumprice: '0.01',
+          device_no: 'TERMINAL-1',
+          pay_time: now,
+          pay_status: '1',
+          tradeStatus: 1,
+        }],
+        total: 1,
+      },
+    });
   });
-  assert.equal(cookieHeader, 'sid=existing');
+  assert.equal(accessTokenSeen, 'login-token');
+  assert.ok(signatureSeen, 'uni 网关请求必须带签名');
   assert.equal(result.records[0].order_no, 'FB-1');
-  assert.deepEqual(result.state.cookies, [['sid', 'renewed']]);
+  assert.equal(result.state.uni.auth_token, 'fresh-auth');
   assert.equal(result.details.normalized, 1);
 
   const normalized = normalizeWorkerFubeiRecords([{
@@ -68,6 +82,13 @@ test('Worker 付呗查询沿用 watcher 的时间窗、终端与成功流水过�
     type: '1',
   }], 'TERMINAL-1');
   assert.equal(bank.records.length, 0);
+});
+
+test('Worker 付呗查询缺登录会话时报明确错误', async () => {
+  await assert.rejects(
+    queryWorkerFubei({ config: { receipt_terminal_no: 'T' }, orders: [] }, {}, null),
+    /登录会话缺失/u,
+  );
 });
 test('收钱吧沿用 MPay 免挂机登录与 Token 流水查询', async () => {
   const now = Math.floor(Date.now() / 1_000);

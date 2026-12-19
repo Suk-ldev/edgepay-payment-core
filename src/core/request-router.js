@@ -2186,6 +2186,15 @@ async function runReceiptPoll(env, ctx, trigger = 'scheduled', workerOnly = fals
     } catch (error) {
       const message = String(error.message ?? error).replace(/[\r\n]+/gu, ' ').slice(0, 200);
       console.warn('receipt_poll_failed', { plugin: account.plugin_code, message });
+      // 平台侧登录态坏了（付呗新版登录强制滑块，会话失效就得人重新粘贴）不能只落
+      // 日志——等发现时已经掉一批单。走统一告警，同一事件 10 分钟静默期内不重复推；
+      // 恢复（下一轮轮询成功）时在下方 clearAlert 销案。
+      await emitAlert(env, {
+        event: `receipt_poll_failed:${account.plugin_code}`,
+        level: 'critical',
+        title: `EdgePay ${plugin.manifest.name}流水查询失败`,
+        message: `${message}\n请到插件配置里检查账号状态或重新保存登录会话。`,
+      }, { secret: settingsEncryptionSecret(env) || String(env.EPAY_KEY ?? '') }).catch(() => {});
       return {
         plugin_code: account.plugin_code,
         plugin_name: plugin.manifest.name,
@@ -2202,6 +2211,11 @@ async function runReceiptPoll(env, ctx, trigger = 'scheduled', workerOnly = fals
       };
     }
   }));
+  // 这轮轮询成功的插件，把它上一条「流水查询失败」告警销案：下次再失败能立刻提醒。
+  for (const summary of results) {
+    if (summary.status !== 'ok' && summary.status !== 'idle') continue;
+    await clearAlert(env, `receipt_poll_failed:${summary.plugin_code}`).catch(() => {});
+  }
   return receiptPollResponse(accounts, results, startedAt, timestamp(), trigger);
 }
 

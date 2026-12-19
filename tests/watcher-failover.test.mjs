@@ -17,7 +17,9 @@ const runtime = {
   },
 };
 const pluginConfig = {
-  fubei_receipt: { enabled: true },
+  // 付呗码牌的 Worker 后备要靠浏览器取回的登录会话：没粘贴会话时 Worker 顶不上，
+  // Docker 掉线应按"无人覆盖"停用通道（canPollReceipts=false → 不算后备）。
+  fubei_receipt: { enabled: true, fubei_login_session: '{"access_token":"t"}' },
   wxpay_receipt: { enabled: true },
   'wxpay_receipt~2': { enabled: true, instance_name: '微信个人收款监听2' },
   wechat_api: { enabled: true },
@@ -337,4 +339,20 @@ test('双监听器只恢复有在线覆盖的通道，无人管的通道继续�
   assert.deepEqual(result.restoreChannelIds, [2], '只恢复有在线覆盖的通道');
   assert.ok(result.state.channels['1'], '通道 1 无人覆盖，继续停用');
   assert.equal(result.state.channels['2'], undefined);
+});
+
+test('付呗码牌没粘贴登录会话时 Worker 顶不上，Docker 掉线自动停用通道', () => {
+  const noSession = {
+    ...pluginConfig,
+    fubei_receipt: { enabled: true, fubei_login_session: '' },
+  };
+  const plan = planWatcherFailovers(
+    registry,
+    noSession,
+    [channel(3, '付呗微信码牌', 'fubei_receipt')],
+    [stale('docker', ['fubei_receipt'])],
+  );
+  assert.deepEqual(plan.disabledChannelIds, [3], '没有可用登录会话就没有 Worker 后备，按无人覆盖停用');
+  assert.equal(plan.nextChannels.find(({ id }) => id === 3).enabled, false);
+  assert.deepEqual(plan.items[0].channelsToDisable.map(({ id }) => id), [3]);
 });

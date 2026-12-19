@@ -164,10 +164,12 @@ test('配置了门店 ID 就直接用，不再查门店列表', async () => {
 });
 
 test('码牌模式不接管下单与匹配，必填项与运行位置按模式区分', () => {
-  const plate = { watcher_username: 'u', watcher_password: 'p' };
+  const plate = { watcher_username: 'u', watcher_password: 'p', fubei_login_session: '{"access_token":"t"}' };
   assert.equal(fubeiReceiptPlugin.prepareReceipt(prepareContext({ config: plate })), null);
   assert.equal(fubeiReceiptPlugin.matchReceipt({ record: { order_no: 'FB-1', price: '0.01' } }), null);
   assert.deepEqual(fubeiReceiptPlugin.missingFields(plate), ['receipt_terminal_no', 'receipt_qrcode_image']);
+  const noSession = { watcher_username: 'u', watcher_password: 'p' };
+  assert.deepEqual(fubeiReceiptPlugin.missingFields(noSession), ['fubei_login_session', 'receipt_terminal_no', 'receipt_qrcode_image']);
   assert.deepEqual(fubeiReceiptPlugin.missingFields(BILL_CONFIG), []);
   assert.equal(fubeiReceiptPlugin.workerOnly(plate), false);
   assert.equal(fubeiReceiptPlugin.workerOnly(BILL_CONFIG), true);
@@ -188,20 +190,23 @@ test('收款单付款记录：只收本系统的收款单与成功交易，支�
   ]);
 });
 
-test('轮询按订单类型分流：收款单订单查 b 站，码牌订单仍查 e 站', async () => {
+test('轮询按订单类型分流：收款单订单查收款单网关，码牌订单查 uni 网关', async () => {
   const now = Math.floor(Date.now() / 1_000);
   const createdAt = new Date((now - 60) * 1_000).toISOString();
   const gateway = fakeGateway({
     payments: [{ receiptId: 'R-0001', payOrderNo: 'PAY-9', payType: 2, realityAmount: 12.34, payTime: now - 10, tradeStatus: 1 }],
   });
-  const eSiteRequests = [];
+  const uniRequests = [];
   const fetchImpl = async (url, options) => {
-    if (new URL(url).hostname === 'e.51fubei.com') {
-      eSiteRequests.push(new URL(url).pathname);
-      return new Response(JSON.stringify({
-        status: 'ok',
-        data: [{ order_sn: 'FB-1', pay_type: 1, order_sumprice: '0.01', device_no: 'T-1', pay_time: now - 5, pay_status: '1', type: '1' }],
-      }), { headers: { 'content-type': 'application/json', 'set-cookie': 'e_sid=renewed; Path=/' } });
+    if (new URL(url).pathname === '/uni/gateway') {
+      uniRequests.push({ body: JSON.parse(String(options.body ?? '{}')), headers: options.headers ?? {} });
+      if (uniRequests.length === 1) {
+        return Response.json({ success: true, data: { authToken: 'auth-live', expirationTime: now + 3600 } });
+      }
+      return Response.json({
+        success: true,
+        data: { list: [{ order_sn: 'FB-1', pay_type: 1, order_sumprice: '0.01', device_no: 'T-1', pay_time: now - 5, pay_status: '1', tradeStatus: 1 }], total: 1 },
+      });
     }
     return gateway.fetchImpl(url, options);
   };
@@ -213,18 +218,22 @@ test('轮询按订单类型分流：收款单订单查 b 站，码牌订单仍�
         { created_at: createdAt, ext_json: {} },
       ],
     },
-    state: {},
+    state: { uni: { access_token: 'login-token' } },
     fetchImpl,
     helpers: pluginHelpers,
   });
 
   assert.deepEqual(result.records.map((record) => record.order_no), ['PAY-9', 'FB-1']);
   assert.equal(result.records[0].receipt_id, 'R-0001');
-  assert.deepEqual(eSiteRequests, ['/User/NewFundManagement/tradestats']);
+  assert.equal(uniRequests[0].body.source, 'MERCHANT_WEB', '第一跳是 uni 网关授权刷新');
+  const orderQuery = uniRequests[1];
+  assert.equal(orderQuery.headers['Access-Token'], 'login-token', '流水查询带登录 accessToken');
+  assert.equal(orderQuery.body.pageSize, 100);
+  assert.deepEqual(orderQuery.body.tradeStatusList, [1], '只查成功流水');
   const query = gateway.calls.find((call) => call.method === 'receipt.web.find.receipt.statistics.list');
   assert.equal(query.content.uid, 2673566, '付款查询必须带登录返回的 uid');
   assert.equal(result.state.receipt_session.token, 'token-live');
-  assert.deepEqual(result.state.cookies, [['e_sid', 'renewed']]);
+  assert.equal(result.state.uni.auth_token, 'auth-live', 'uni 授权令牌要并回登录态');
 });
 
 test('收款单付款按收款单号认领，金额不符或订单已过期都不认', () => {

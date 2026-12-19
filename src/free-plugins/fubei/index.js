@@ -16,8 +16,17 @@ export { buildWorkerFubeiQuery, normalizeWorkerFubeiRecords, queryWorkerFubei } 
 export { gatewaySign } from './receipt-site.js';
 export { normalizeBillPayments } from './bill-mode.js';
 
-const PLATE_REQUIRED = ['watcher_username', 'watcher_password', 'receipt_terminal_no', 'receipt_qrcode_image'];
+const PLATE_REQUIRED = ['watcher_username', 'watcher_password', 'fubei_login_session', 'receipt_terminal_no', 'receipt_qrcode_image'];
 const BILL_REQUIRED = ['watcher_username', 'watcher_password'];
+
+/** 配置里有没有可用的浏览器登录会话（码牌模式 Worker 轮询的前提）。 */
+function hasLoginSession(config = {}) {
+  try {
+    return Boolean(JSON.parse(String(config.fubei_login_session ?? ''))?.access_token);
+  } catch {
+    return false;
+  }
+}
 
 async function pollReceipts({ account, state = {}, fetchImpl }) {
   const orders = Array.isArray(account.orders) ? account.orders : [];
@@ -57,6 +66,11 @@ export const fubeiReceiptPlugin = definePlugin({
       { key: 'watcher_username', label: '平台登录账号', type: 'text' },
       { key: 'watcher_password', label: '平台登录密码', type: 'password', secret: true },
       {
+        key: 'fubei_login_session', label: '登录会话', type: 'textarea', secret: true,
+        placeholder: '{"access_token":"...","uid":123}',
+        help: '码牌模式必填。付呗新版商户后台登录带滑块验证，插件无法自动登录：在电脑浏览器登录 b.51fubei.com 后，按帮助文档从浏览器里取出会话粘贴到这里。收款单模式不需要填（Worker 自主登录收款单网关，不走这个会话）。',
+      },
+      {
         key: 'receipt_bill_mode', label: '收款方式', type: 'select', defaultValue: 'plate',
         options: [['plate', '码牌（用户手输金额）'], ['bill', '收款单（免输金额，仅 Worker）']],
         help: '收款单模式下每笔订单自动在付呗建一张固定金额的收款单，不需要码牌、终端号，也不做金额偏移。',
@@ -92,7 +106,7 @@ export const fubeiReceiptPlugin = definePlugin({
       <h4>码牌模式</h4>
       <p><strong>终端号不用去猜，也不要填平台订单号。</strong>本插件可以从付呗最近成功流水里读取设备编号和门店编号，并直接回填配置。</p>
       <ol>
-        <li>打开“插件配置 → 付呗收款”，先填写付呗商户后台的登录账号和<strong>原始密码</strong>。终端号暂时留空，点击保存；显示“配置未完整”是正常的。</li>
+        <li>打开“插件配置 → 付呗收款”，先填写付呗商户后台的登录账号和<strong>原始密码</strong>，再填写<strong>登录会话</strong>（见下方“如何获取登录会话”）。终端号暂时留空，点击保存；显示“配置未完整”是正常的。</li>
         <li>用准备接入的那块付呗码牌真实收一笔容易辨认的小额款，等付呗商户后台显示交易成功。不要用未支付订单，也不要只生成二维码。</li>
         <li>在付款后的 5 分钟内回到插件编辑区，点击“查询最近流水”。这次查询会故意忽略当前填写的终端号和门店号，避免错号把真实流水过滤掉。</li>
         <li>按到账时间、金额和支付方式找到刚才那笔，核对后点击右侧“填入编号”。流水里的 <code>device_no</code> 会填入“收款终端号”，<code>store_id</code> 会填入“门店 ID / 收款账号标识”；<code>order_sn</code> 是交易单号，不能当终端号。</li>
@@ -100,7 +114,16 @@ export const fubeiReceiptPlugin = definePlugin({
         <li>到“通道管理”新增通道。微信选择 <code>wxpay</code>，支付宝选择 <code>alipay</code>；两种都收时分别建立两个通道，再各做一笔小额测试。</li>
       </ol>
       <p>“查询最近流水”没有结果时：确认付款确实成功且发生在近 5 分钟内；确认登录账号能在付呗后台看到该门店流水；如提示登录失败，先在付呗后台检查密码、设备验证或风控状态，再重新保存账号密码。</p>
-      <p>运行位置：码牌模式 Worker 可直接查询，部署了 Docker 时由 Docker 优先；收款单模式只在 Worker 运行。系统自动维护登录态并加密保存在 D1，不需要手工复制 Cookie、Token。</p>
+      <h4>如何获取登录会话（码牌模式必填）</h4>
+      <p>付呗新版商户后台登录时强制滑块验证，插件无法自动登录，需要你从浏览器里取出一次登录会话。步骤（约 2 分钟）：</p>
+      <ol>
+        <li>在电脑 Chrome/Edge 浏览器里打开 <code>b.51fubei.com</code> 并正常登录付呗商户后台。</li>
+        <li>按 <code>F12</code> 打开开发者工具，切到“应用”（Application）→“本地存储”（Local Storage）→ <code>https://b.51fubei.com</code>。</li>
+        <li>找到键 <code>accessToken</code>（或 <code>currentToken</code>），复制它的值。</li>
+        <li>回到插件配置的“登录会话”框，粘贴 <code>{"access_token":"刚才复制的值"}</code>（注意用英文双引号），保存。</li>
+      </ol>
+      <p>会话失效时（后台会推送“流水查询失败”告警，日志报 <code>22001</code>），重复上面步骤重新取一次即可。收款单模式不需要填登录会话。</p>
+      <p>运行位置：码牌模式 Worker 可直接查询，部署了 Docker 时由 Docker 优先；收款单模式只在 Worker 运行。系统自动维护授权令牌并加密保存在 D1，不需要手工复制 Cookie、Token。</p>
     `,
   },
 
@@ -121,6 +144,14 @@ export const fubeiReceiptPlugin = definePlugin({
   // 码牌流水没有收款单号，matchBill 会返回 null，交回核心按金额匹配。
   matchReceipt(context) {
     return matchBill(context);
+  },
+
+  // Docker 掉线时"Worker 能不能顶上"由这里说了算：码牌模式的 Worker 轮询要靠
+  // 浏览器取回的登录会话（新版登录强制滑块），没粘贴会话就顶不上——这时必须
+  // 让失效转移把通道按"无人覆盖"自动停用，而不是留一条收不到单的假后备。
+  canPollReceipts(config) {
+    if (isBillMode(config)) return true;
+    return hasLoginSession(config);
   },
 
   pollReceipts,
