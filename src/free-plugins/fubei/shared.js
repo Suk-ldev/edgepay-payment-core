@@ -4,7 +4,9 @@
 
 const REQUEST_TIMEOUT_MS = 12_000;
 
-export const BROWSER_USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122 Safari/537.36';
+// b 站前的阿里云 WAF 按 UA 指纹放行：精简 UA（无 KHTML 标记）一律 405 硬拦，
+// 完整 Chrome UA 才放行（2026-12 实测）。别再缩写成 Chrome/122 Safari 这种形式。
+export const BROWSER_USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
 export function safeText(value, maximum = 160) {
   return String(value ?? '').replace(/[\r\n]+/gu, ' ').slice(0, maximum);
