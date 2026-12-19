@@ -15,8 +15,7 @@
  * 时查流水」，登录由外部完成（见 gateway-login.md 计划）。
  */
 
-import { createHash } from 'node:crypto';
-import vm from 'node:vm';
+import { md5Hex } from '../../epay-v1.js';
 import {
   BROWSER_USER_AGENT, CookieJar, fetchWithTimeout, formatShanghai, jsonResponse, safeText,
 } from './shared.js';
@@ -35,28 +34,48 @@ const TRADE_STATUS_SUCCESS = 1;
 const ORDER_PAGE_SIZE = 100;
 const ORDER_MAX_PAGES = 10;
 
-export function uniSignature(data) {
-  return createHash('md5').update(JSON.stringify(data) + UNI_SALT).digest('hex');
+export async function uniSignature(data) {
+  return md5Hex(JSON.stringify(data) + UNI_SALT);
 }
 
-export function gatewaySign(method, content) {
+export async function gatewaySign(method, content) {
   const fields = { appid: GATEWAY_APPID, content, method, salt: GATEWAY_SALT, version: GATEWAY_VERSION };
-  return createHash('md5').update(JSON.stringify(fields).replaceAll('\\', '')).digest('hex');
+  return md5Hex(JSON.stringify(fields).replaceAll('\\', ''));
 }
 
 /**
- * 解一次阿里云 WAF 的 acw_sc__v2 挑战：把响应页里两段 <script> 放进 vm 执行，
- * 段内会调用 document.cookie 的 setter 写 acw_sc__v2。
- * 返回 null 表示响应不是挑战页（业务层已放行）。
+ * 解一次阿里云 WAF 的 acw_sc__v2 挑战，返回可用的 Cookie 头；响应不是挑战页时返回 null。
+ *
+ * Workers 没有 node:vm，Docker/Worker 两边统一用 new Function 沙箱。挑战页有
+ * 两段脚本：小脚本从 #renderData 读种子、定义 getRenderData/renderData/arg1/
+ * setCookie/reload；大脚本（约 19KB 混淆）读小脚本留下的**全局**（尤其 window.arg1）
+ * 算出 cookie 值，经 window.reload(值)（其内部 setCookie）写回。因此两段脚本
+ * 必须共享作用域、且小脚本的产物要挂在 window 上——Workers 的 eval 被禁，
+ * 这里用「自己按小脚本语义预置这些全局」替代执行它：
+ *   - arg1 = renderData.l1.slice(10, 60)（种子）；
+ *   - reload(值) / setCookie(name, 值) 转发到 document.cookie 的 jar。
+ * 混淆部分（真正的算法）交给 new Function 跑，浏览器全局全部注入、globalThis
+ * 指向沙箱（脚本里有 typeof globalThis 探测）。脚本尾部的兜底分支可能抛错，
+ * 不看它是否"跑完"，只看 jar 里有没有解出值。
  */
 export function solveAcwChallenge(html) {
   if (!html || !html.includes('acw_sc__v2')) return null;
   const scripts = [...html.matchAll(/<script(?: name="[^"]*")?>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-  if (!scripts.length) return null;
+  if (scripts.length < 2) return null;
+  const [smallScript, bigScript] = scripts;
+  // 挑战脚本引用的浏览器全局必须在注入清单里；缺一个脚本就走不到写 cookie 的分支。
+  const textareaMatch = html.match(/<textarea id="renderData"[^>]*>([\s\S]*?)<\/textarea>/);
+  if (!textareaMatch) return null;
+  let renderData;
+  try { renderData = JSON.parse(textareaMatch[1]); } catch { return null; }
+  if (!renderData?.l1) return null;
+
   const jar = new Map();
-  const context = {
+  const setCookie = (name, value) => {
+    jar.set(String(name), String(value ?? '').split(';', 1)[0]);
+  };
+  const sandbox = {
     document: {
-      // 小脚本从 #renderData 读种子；混淆脚本按 id/name 读 textarea，原样回给它们。
       getElementById: (id) => ({ innerHTML: extractTextarea(html, id) }),
       referrer: '',
       set cookie(value) {
@@ -68,7 +87,12 @@ export function solveAcwChallenge(html) {
         return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
       },
     },
-    location: { href: 'https://b.51fubei.com/', reload() {} },
+    location: {
+      href: `${DEFAULT_GATEWAY_BASE_URL}/`,
+      // 大脚本算出结果后调 window.reload(值)；真实浏览器里它跳转回本页带上 cookie，
+      // 无头环境直接把值写进 jar，语义一致。
+      reload(value) { if (value !== undefined && value !== null && value !== '') setCookie('acw_sc__v2', value); },
+    },
     navigator: { userAgent: BROWSER_USER_AGENT, language: 'zh-CN' },
     screen: { width: 1920, height: 1080 },
     history: { length: 1 },
@@ -80,15 +104,25 @@ export function solveAcwChallenge(html) {
       this.setRequestHeader = () => {};
       this.onreadystatechange = null;
     },
+    // —— 小脚本的全局，按其真实语义预置 ——
+    arg1: String(renderData.l1).slice(10, 60),
+    renderData,
+    getRenderData: () => textareaMatch[1],
+    setCookie,
+    reload(value) { if (value !== undefined && value !== null && value !== '') setCookie('acw_sc__v2', value); },
   };
-  context.window = context;
-  context.self = context;
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.top = sandbox;
+  sandbox.parent = sandbox;
+  sandbox.frames = sandbox;
+  const names = Object.keys(sandbox);
   try {
-    vm.createContext(context);
-    for (const code of scripts) vm.runInContext(code, context, { timeout: 5_000, displayErrors: false });
+    const runner = new Function(...names, `${bigScript}\n;return void 0;`);
+    runner(...names.map((name) => sandbox[name]));
   } catch {
-    // 挑战脚本尾部的兜底分支（location.reload 等）可能抛错，但 cookie 已经写上了，
-    // 不看脚本是否"跑完"，只看 jar 里有没有解出值。
+    /* 见上：错误不影响已写上的 cookie */
   }
   const value = jar.get('acw_sc__v2');
   return value ? `acw_sc__v2=${value}` : null;
@@ -115,7 +149,7 @@ function wafHeaders(cookie = '') {
 /** POST /api/gateway（college 域，登录 / captcha 配置用）。 */
 export async function postApiGateway(method, content, { fetchImpl = null, cookie = '' } = {}) {
   const body = new URLSearchParams({
-    appid: GATEWAY_APPID, content, method, version: GATEWAY_VERSION, sign: gatewaySign(method, content),
+    appid: GATEWAY_APPID, content, method, version: GATEWAY_VERSION, sign: await gatewaySign(method, content),
   }).toString();
   let response = await fetchWithTimeout(
     `${DEFAULT_GATEWAY_BASE_URL}/api/gateway`,
@@ -157,7 +191,7 @@ export async function refreshUniAuth({ fetchImpl = null, cookie = '', accessToke
     'content-type': 'application/json;charset=utf-8',
     source: UNI_SOURCE,
     'Access-Token': accessToken,
-    Signature: uniSignature(data),
+    Signature: await uniSignature(data),
   };
   let response = await fetchWithTimeout(
     `${DEFAULT_GATEWAY_BASE_URL}/uni/gateway`,
@@ -205,7 +239,7 @@ export async function postUniGateway(data, { fetchImpl = null, cookie = '', acce
     source: UNI_SOURCE,
     'Access-Token': accessToken,
     Authorization: token,
-    Signature: uniSignature(data),
+    Signature: await uniSignature(data),
   };
   let response = await fetchWithTimeout(
     `${DEFAULT_GATEWAY_BASE_URL}/uni/gateway`,
