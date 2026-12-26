@@ -50,7 +50,7 @@ let channelPluginsState = [];
 let duplicateSourceCode = '';
 let ordersState = [];
 let orderPagination = { total: 0, page: 1, pageSize: 20, pageCount: 0 };
-const orderQuery = {
+const defaultOrderQuery = {
   page: 1,
   page_size: 20,
   search_field: 'all',
@@ -59,6 +59,7 @@ const orderQuery = {
   status: '',
   callback_status: '',
 };
+const orderQuery = { ...defaultOrderQuery };
 let activePluginCode = '';
 let pluginEditorSequence = 0;
 let receiptDiscoveryRecords = [];
@@ -87,10 +88,14 @@ const ADMIN_SECTIONS = Object.freeze({
   keys: '密钥管理',
   docs: '使用文档',
 });
-const activeAdminSection = (() => {
+function currentAdminSection() {
   const key = location.pathname.replace(/^\/admin\/?/u, '').replace(/\/+$/u, '');
   return Object.hasOwn(ADMIN_SECTIONS, key) ? key : 'site';
-})();
+}
+let activeAdminSection = currentAdminSection();
+const adminLoading = document.querySelector('#admin-loading');
+let statusTimer;
+let statusPoll;
 
 function text(value) {
   return String(value ?? '')
@@ -189,13 +194,23 @@ function renderSystemStatus(payload = {}) {
 }
 
 async function loadSystemStatus({ quiet = false } = {}) {
+  if (quiet && (document.hidden || pendingActions || statusPoll || navigation || activeAdminSection !== 'status')) return;
+  statusPoll?.abort();
+  const poll = quiet ? new AbortController() : null;
+  statusPoll = poll;
   if (!quiet) {
     systemStatusRefresh.disabled = true;
     systemStatusRefresh.textContent = '刷新中…';
   }
   try {
-    renderSystemStatus(await request('/admin/api/system-status'));
+    const payload = quiet
+      ? await request('/admin/api/system-status', { signal: poll.signal })
+      : await request('/admin/api/system-status');
+    renderSystemStatus(payload);
+    adminLoading.hidden = true;
+    document.getElementById('status').hidden = false;
   } finally {
+    if (statusPoll === poll) statusPoll = null;
     if (!quiet) {
       systemStatusRefresh.disabled = false;
       systemStatusRefresh.textContent = '刷新状态';
@@ -211,9 +226,14 @@ function showNotice(message, state = 'ok') {
   noticeTimer = setTimeout(() => notice.classList.remove('visible'), 3200);
 }
 
-async function request(path, options = {}) {
+async function request(path, { signal, ...options } = {}) {
+  // 只中止离开栏目时仍在等待的首屏读取和轮询，写操作及其后续刷新沿用原生页面导航。
+  const action = !signal && path !== '/admin/api/version';
+  if (action) pendingActions += 1;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45_000);
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(abort, 45_000);
   try {
     const response = await fetch(path, {
       credentials: 'same-origin',
@@ -224,6 +244,7 @@ async function request(path, options = {}) {
         ...(options.headers ?? {}),
       },
     });
+    if (signal?.aborted) throw signal.reason;
     if (response.status === 401) {
       location.replace('/admin/login');
       throw new Error('unauthorized');
@@ -233,15 +254,21 @@ async function request(path, options = {}) {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     return payload;
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
     throw error;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+    if (action) pendingActions -= 1;
   }
 }
+let pendingActions = 0;
 
 const VERSION_UPDATE_SNOOZE_COOKIE = 'edgepay_version_update_snoozed';
 let offeredVersion = '';
+let navigation;
+let nextVersionCheck = 0;
 
 /** 本次会话里点过"暂不升级"的那个版本；再出更新的版本照样弹。 */
 function snoozedVersion() {
@@ -262,6 +289,9 @@ function dismissVersionUpdate() {
 }
 
 async function checkVersionUpdate() {
+  // 如果触发检查的页面在返回前已被切走，交给新页面在自己的数据到位后再查。
+  if (navigation) return;
+  nextVersionCheck = Date.now() + 10 * 60_000;
   try {
     const payload = await request('/admin/api/version');
     if (!payload.ok) {
@@ -273,8 +303,8 @@ async function checkVersionUpdate() {
     document.querySelector('#version-update-message').textContent = `当前版本 ${payload.current_version}，最新版本 ${payload.latest_version}。`;
     document.querySelector('#version-update-confirm').onclick = () => location.assign(payload.deploy_url);
     versionUpdateDialog.showModal();
-  } catch (error) {
-    if (error.message === 'unauthorized') throw error;
+  } catch {
+    // 401 已由 request 跳转登录，后台检查无需打断当前栏目。
   }
 }
 
@@ -421,10 +451,10 @@ function renderSiteConfig(
   pollTriggerUrl = String(nextPollTriggerUrl || '');
   tickTriggerUrl = String(nextTickTriggerUrl || '');
   deploymentPlatform = nextPlatform === 'makers' ? 'makers' : 'cloudflare';
-  // 文档里 Cloudflare 与 Makers 两套说明并存，只显示当前平台那一套。
-  document.querySelectorAll('[data-platform]').forEach((element) => {
-    element.hidden = element.dataset.platform !== deploymentPlatform;
-  });
+  if (activeAdminSection === 'docs') {
+    renderDocUrls();
+    return;
+  }
   document.querySelector('#site-merchant-name').value = String(config?.merchant_name ?? 'EdgePay');
   document.querySelector('#site-order-expire-minutes').value = String(config?.order_expire_minutes ?? 5);
   document.querySelector('#site-cashier-footer-html').value = String(config?.cashier_footer_html ?? '');
@@ -433,6 +463,22 @@ function renderSiteConfig(
   document.querySelector('#site-contact-qr-label').value = String(config?.contact_qr_label ?? '手机微信扫码添加好友');
   document.querySelector('#site-contact-url').value = contactUrl;
   document.querySelector('#site-contact-open').href = contactUrl;
+  setImageUploadValue(
+    siteForm.querySelector('[data-image-upload="contact_avatar_image"]'),
+    config?.contact_avatar_image,
+    '/contact/default-avatar.png',
+  );
+  setImageUploadValue(
+    siteForm.querySelector('[data-image-upload="contact_qrcode_image"]'),
+    config?.contact_qrcode_image,
+  );
+}
+
+function renderDocUrls() {
+  // 文档里 Cloudflare 与 Makers 两套说明并存，只显示当前平台那一套。
+  document.querySelectorAll('[data-platform]').forEach((element) => {
+    element.hidden = element.dataset.platform !== deploymentPlatform;
+  });
   document.querySelector('#docs-contact-url').textContent = contactUrl;
   document.querySelector('#docs-wechat-notify').textContent = `${location.origin}/api/pay/{通道ID}/notify`;
   const pollTriggerText = pollTriggerUrl || '尚未配置轮询触发 Token';
@@ -443,15 +489,6 @@ function renderSiteConfig(
   document.querySelectorAll('[data-poll-docker-command]').forEach((element) => {
     element.textContent = pollTriggerUrl ? pollDockerCommand(pollTriggerUrl) : pollTriggerText;
   });
-  setImageUploadValue(
-    siteForm.querySelector('[data-image-upload="contact_avatar_image"]'),
-    config?.contact_avatar_image,
-    '/contact/default-avatar.png',
-  );
-  setImageUploadValue(
-    siteForm.querySelector('[data-image-upload="contact_qrcode_image"]'),
-    config?.contact_qrcode_image,
-  );
 }
 
 async function saveSiteConfig(event) {
@@ -608,8 +645,9 @@ async function createChannel(event) {
 
 function applyChannelFilters() {
   const keyword = channelQuery.keyword.toLowerCase();
+  const byId = new Map(channelsState.map((channel) => [String(channel.id), channel]));
   for (const row of channelBody.querySelectorAll('[data-channel-id]')) {
-    const channel = channelsState.find((candidate) => String(candidate.id) === row.dataset.channelId);
+    const channel = byId.get(row.dataset.channelId);
     if (!channel) continue;
     const matchesKeyword = !keyword || [
       channel.id,
@@ -1156,6 +1194,7 @@ async function handleImageFile(input) {
   const uploadButton = container.querySelector('[data-upload-image]');
   const file = input.files?.[0];
   if (!file) return;
+  pendingActions += 1;
   uploadButton.disabled = true;
   uploadButton.textContent = '处理中…';
   try {
@@ -1165,6 +1204,7 @@ async function handleImageFile(input) {
   } catch (error) {
     showNotice(error.message, 'error');
   } finally {
+    pendingActions -= 1;
     input.value = '';
     uploadButton.disabled = false;
     uploadButton.textContent = container.dataset.imageKind === 'avatar' ? '上传头像' : '上传图片';
@@ -1224,6 +1264,7 @@ async function pollReceiptDiscovery(pluginCode, requestId, sequence) {
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline && activePluginCode === pluginCode && receiptDiscoverySequence === sequence) {
     await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (receiptDiscoverySequence !== sequence) return;
     const payload = await request(`/admin/api/plugins/${encodeURIComponent(pluginCode)}/recent-receipts?request_id=${encodeURIComponent(requestId)}`);
     if (['pending', 'running'].includes(payload.status)) {
       pluginReceiptDiscoveryStatus.textContent = payload.status === 'running'
@@ -1604,7 +1645,7 @@ async function copyValue(value, successMessage = '已复制') {
 
 function applyAdminSection() {
   for (const section of document.querySelectorAll('.ui-admin-main > .ui-section')) {
-    section.hidden = section.id !== activeAdminSection;
+    section.hidden = true;
   }
   for (const link of document.querySelectorAll('[data-section-link]')) {
     const selected = link.dataset.sectionLink === activeAdminSection;
@@ -1618,35 +1659,45 @@ function applyAdminSection() {
 }
 
 async function load({ keepEditor = false } = {}) {
+  const signal = navigation?.signal;
+  const read = (path) => request(path, { signal });
   try {
     if (activeAdminSection === 'status') {
-      await loadSystemStatus();
+      renderSystemStatus(await read('/admin/api/system-status'));
     } else if (activeAdminSection === 'site' || activeAdminSection === 'docs') {
-      const site = await request('/admin/api/site');
+      const site = await read(activeAdminSection === 'docs' ? '/admin/api/site?view=docs' : '/admin/api/site');
       renderSiteConfig(site.config, site.contact_url, site.poll_trigger_url, site.platform, site.tick_trigger_url);
+      if (activeAdminSection === 'docs') renderPluginDocs(site.plugin_docs ?? []);
     } else if (activeAdminSection === 'plugins') {
-      const plugins = await request('/admin/api/plugins?view=summary');
+      const plugins = await read('/admin/api/plugins?view=summary&docs=0');
       if (!keepEditor) pluginForms = [];
       pluginsState = plugins.results;
       renderPlugins(plugins.results);
       renderLicenseProblem(plugins.license ?? {});
       renderPendingInstall(plugins.pending_install ?? [], plugins.upgrade_url ?? '', plugins.license ?? {});
-      renderPluginDocs(plugins.results);
       if (!keepEditor) closePluginEditor();
     } else if (activeAdminSection === 'channels') {
-      const channels = await request('/admin/api/channels');
+      const channels = await read('/admin/api/channels');
       channelPluginsState = channels.plugins ?? [];
       renderChannels(channels.results);
     } else if (activeAdminSection === 'alerts') {
-      const alerts = await request('/admin/api/alerts');
+      const alerts = await read('/admin/api/alerts');
       renderAlertConfig(alerts.config);
     } else if (activeAdminSection === 'orders') {
-      await loadOrders();
+      renderOrders(await read(orderRequestPath()));
     } else if (activeAdminSection === 'keys') {
-      const keys = await request('/admin/api/keys');
+      const keys = await read('/admin/api/keys');
       renderKeys(keys.keys);
     }
+    if (signal) {
+      adminLoading.hidden = true;
+      document.getElementById(activeAdminSection).hidden = false;
+    }
   } catch (error) {
+    if (signal?.aborted) return;
+    if (signal) {
+      adminLoading.textContent = '读取失败，请重新点击当前栏目重试';
+    }
     if (error.message !== 'unauthorized') {
       if (activeAdminSection === 'plugins') {
         pluginBody.innerHTML = '<tr><td colspan="6" class="ui-empty">无法加载配置</td></tr>';
@@ -1660,6 +1711,8 @@ async function load({ keepEditor = false } = {}) {
       }
       showNotice(error.message, 'error');
     }
+  } finally {
+    if (signal && !signal.aborted) navigation = null;
   }
 }
 
@@ -1681,32 +1734,22 @@ pluginBody.addEventListener('change', (event) => {
   const input = event.target.closest('[data-toggle-plugin]');
   if (input) setPluginEnabled(input.dataset.togglePlugin, input.checked, input);
 });
-pluginFilters.addEventListener('input', () => {
-  const data = new FormData(pluginFilters);
-  pluginQuery.keyword = String(data.get('keyword') ?? '').trim();
-  pluginQuery.status = String(data.get('status') ?? '').trim();
-  renderPlugins();
-});
-pluginFilters.addEventListener('change', () => {
-  const data = new FormData(pluginFilters);
-  pluginQuery.keyword = String(data.get('keyword') ?? '').trim();
-  pluginQuery.status = String(data.get('status') ?? '').trim();
-  renderPlugins();
-});
-pluginFilters.addEventListener('submit', (event) => {
-  event.preventDefault();
-});
-for (const eventName of ['input', 'change']) {
-  channelFilters.addEventListener(eventName, () => {
-    const data = new FormData(channelFilters);
-    channelQuery.keyword = String(data.get('keyword') ?? '').trim();
-    channelQuery.status = String(data.get('status') ?? '').trim();
-    applyChannelFilters();
-  });
+function bindFilters(form, query, refresh) {
+  function update() {
+    const data = new FormData(form);
+    const keyword = String(data.get('keyword') ?? '').trim();
+    const status = String(data.get('status') ?? '').trim();
+    // 搜索框失焦时又会触发 change，重复重绘会移除鼠标刚按下的配置按钮。
+    if (keyword === query.keyword && status === query.status) return;
+    Object.assign(query, { keyword, status });
+    refresh();
+  }
+  form.addEventListener('input', update);
+  form.addEventListener('change', update);
+  form.addEventListener('submit', (event) => event.preventDefault());
 }
-channelFilters.addEventListener('submit', (event) => {
-  event.preventDefault();
-});
+bindFilters(pluginFilters, pluginQuery, renderPlugins);
+bindFilters(channelFilters, channelQuery, applyChannelFilters);
 document.addEventListener('click', (event) => {
   const uploadButton = event.target.closest('[data-upload-image]');
   if (uploadButton) {
@@ -2049,6 +2092,7 @@ systemStatusRefresh.addEventListener('click', async () => {
 
 systemStatusClear?.addEventListener('click', async () => {
   if (!confirm('清除所有监听端的在线状态？仍在运行的监听端会在下次上报后重新出现。')) return;
+  statusPoll?.abort();
   systemStatusClear.disabled = true;
   systemStatusClear.textContent = '清除中…';
   try {
@@ -2067,6 +2111,7 @@ systemStatusGrid.addEventListener('click', async (event) => {
   if (!button) return;
   if (!confirm('清除应用宝监听的微信登录状态？\n\n清除后需要重新扫码登录；扫码前这条通道会在约 2 分钟后自动暂停，登录后自动恢复。')) return;
   button.disabled = true;
+  statusPoll?.abort();
   button.textContent = '提交中…';
   try {
     renderSystemStatus(await request('/admin/api/system-status/yyb-logout', { method: 'POST', body: JSON.stringify({}) }));
@@ -2116,10 +2161,92 @@ document.querySelector('#alert-test')?.addEventListener('click', async (event) =
   }
 });
 
-applyAdminSection();
-// 版本检查不参与首屏：等页面数据到位再问，免得和插件列表抢连接。
-// 服务端那边也做了缓存，正常情况下这一下只是读一次 D1。
-load().finally(checkVersionUpdate);
-if (activeAdminSection === 'status') {
-  setInterval(() => loadSystemStatus({ quiet: true }).catch(() => {}), 15_000);
+// 栏目共用同一份 HTML。只复用外壳，每次进入仍请求有会话校验的 API。
+function leaveAdminSection() {
+  navigation?.abort();
+  statusPoll?.abort();
+  statusPoll = null;
+  clearInterval(statusTimer);
+  clearTimeout(noticeTimer);
+  notice.classList.remove('visible');
+  // 清掉离开页面时的编辑内容，包括隐藏的收款码、凭据和订单详情。
+  for (const form of document.querySelectorAll(`#${activeAdminSection} form, dialog form`)) form.reset();
+  if (activeAdminSection === 'plugins') {
+    closePluginEditor();
+    resetReceiptDiscovery();
+    pluginFields.replaceChildren();
+    pluginForms = [];
+    pluginsState = [];
+    pluginBody.replaceChildren();
+    Object.assign(pluginQuery, { keyword: '', status: 'licensed' });
+  } else if (activeAdminSection === 'channels') {
+    channelsState = [];
+    channelPluginsState = [];
+    channelBody.replaceChildren();
+    channelTestResult.replaceChildren();
+    channelTestRecords.replaceChildren();
+    Object.assign(channelQuery, { keyword: '', status: '' });
+  } else if (activeAdminSection === 'orders') {
+    closeOrderMenu();
+    ordersState = [];
+    activeOrderAction = null;
+    orderBody.replaceChildren();
+    orderDetailBody.replaceChildren();
+    document.querySelector('#order-action-summary').textContent = '';
+    Object.assign(orderQuery, defaultOrderQuery);
+  } else if (activeAdminSection === 'status') {
+    systemStatusGrid.replaceChildren();
+  } else if (activeAdminSection === 'keys') {
+    document.querySelector('#key-result-value').value = '';
+  } else if (activeAdminSection === 'site' || activeAdminSection === 'docs') {
+    pollTriggerUrl = '';
+    tickTriggerUrl = '';
+    for (const input of siteForm.querySelectorAll('input[type="hidden"]')) input.value = '';
+    for (const image of siteForm.querySelectorAll('img')) image.removeAttribute('src');
+    for (const element of document.querySelectorAll('[data-poll-trigger-url], [data-tick-trigger-url], [data-poll-docker-command]')) {
+      element.textContent = '';
+    }
+  }
 }
+
+function openAdminSection() {
+  activeAdminSection = currentAdminSection();
+  applyAdminSection();
+  adminLoading.textContent = '正在读取…';
+  adminLoading.hidden = false;
+  navigation = new AbortController();
+  if (activeAdminSection === 'status') {
+    statusTimer = setInterval(() => loadSystemStatus({ quiet: true }).catch(() => {}), 15_000);
+  }
+  // 版本检查排在首屏读取之后。同一后台内切换栏目时跟随服务端的十分钟缓存。
+  if (Date.now() >= nextVersionCheck) load().finally(checkVersionUpdate);
+  else load();
+}
+
+function canSwitchSection() {
+  return !pendingActions && !document.querySelector('dialog[open]');
+}
+
+for (const link of document.querySelectorAll('[data-section-link]')) {
+  link.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        || link.target || !canSwitchSection()) return;
+    if (location.href !== link.href) history.pushState(null, '', link.href);
+    event.preventDefault();
+    if (navigation && activeAdminSection === link.dataset.sectionLink) return;
+    leaveAdminSection();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    openAdminSection();
+  });
+}
+window.addEventListener('popstate', () => {
+  if (!canSwitchSection()) return location.reload();
+  leaveAdminSection();
+  openAdminSection();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && activeAdminSection === 'status' && !navigation) {
+    loadSystemStatus({ quiet: true }).catch(() => {});
+  }
+});
+openAdminSection();

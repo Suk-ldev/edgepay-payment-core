@@ -7,6 +7,7 @@
     <title>EdgePay · 管理后台</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/app.js"></script>
   </head>
   <body class="ui-admin-shell">
     <aside class="ui-sidebar">
@@ -29,9 +30,10 @@
     </aside>
     <main class="ui-admin-main">
       <header class="ui-admin-header">
-        <div><p class="ui-kicker">EDGEPAY / PLATFORM</p><h1 id="admin-page-title">收银台设置</h1></div>
+        <div><p class="ui-kicker">EDGEPAY / PLATFORM</p><h1 id="admin-page-title">管理后台</h1></div>
         <div class="ui-user"><span class="ui-online-dot" aria-hidden="true"></span>管理会话有效<form action="/admin/logout" method="post"><button type="submit">退出登录</button></form></div>
       </header>
+      <p id="admin-loading" class="ui-empty" role="status">正在读取…</p>
 
       <section id="status" class="ui-section" hidden>
         <div class="ui-section-heading">
@@ -45,7 +47,7 @@
         </div>
       </section>
 
-      <section id="site" class="ui-section">
+      <section id="site" class="ui-section" hidden>
         <div class="ui-section-heading">
           <div><h2>收银台设置</h2></div>
           <p>商户名称会显示在收银台顶部；所有新订单按这里的分钟数超时，默认 5 分钟。</p>
@@ -761,6 +763,5 @@
     </dialog>
 
     <div id="admin-notice" class="ui-admin-notice" role="status" aria-live="polite"></div>
-    <script type="module" src="/app.js"></script>
   </body>
 </html>

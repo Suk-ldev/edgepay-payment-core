@@ -25,6 +25,10 @@ CREATE INDEX IF NOT EXISTS idx_payment_attempts_plugin_status_expire
 CREATE INDEX IF NOT EXISTS idx_payment_attempts_status_expire
   ON payment_attempts(status, expires_at);
 
+-- 后台默认从最新订单开始分页，直接按索引读取当前页。
+CREATE INDEX IF NOT EXISTS idx_payment_attempts_created
+  ON payment_attempts(created_at DESC);
+
 -- 收款信号先以 source + event_id 去重；任何重复投递都不会重复改变订单状态。
 CREATE TABLE IF NOT EXISTS receipt_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

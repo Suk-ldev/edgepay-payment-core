@@ -270,6 +270,17 @@ test('收银台接口把已过期支付单显示为超时，但不为此写库',
   assert.equal(order.data.order.status_text, '已超时');
   assert.equal(env.DB.payment.status, 'PAYING');
 
+  const context = await (await worker.fetch(
+    new Request('https://pay.example/api/cashier/context?biz_no=ORDER-CASHIER-1'),
+    env,
+    ctx,
+  )).json();
+  assert.equal(context.data.biz_order.status_text, '已超时');
+  assert.equal(context.data.active_pay_order.status, 5);
+  assert.equal(context.data.can_pay, false);
+  assert.deepEqual(context.data.available_pay_types, []);
+  assert.equal(env.DB.payment.status, 'PAYING', '打开收银台不能触发写库');
+
   // 没到期的单子不受影响。
   env.DB.payment.expires_at = '2999-01-01T00:00:00.000Z';
   const live = await (await worker.fetch(new Request(url), env, ctx)).json();

@@ -59,6 +59,19 @@ function timestamp() {
   return new Date().toISOString();
 }
 
+function expireDuePaymentsStatement(env) {
+  const now = timestamp();
+  return env.DB.prepare(`
+    UPDATE payment_attempts
+    SET status = 'EXPIRED', updated_at = ?
+    WHERE status IN ('PENDING', 'PAYING') AND expires_at <= ?
+  `).bind(now, now);
+}
+
+export async function expireDuePayments(env) {
+  return expireDuePaymentsStatement(env).run();
+}
+
 function parseJson(value) {
   try { return JSON.parse(value ?? '{}') ?? {}; } catch { return {}; }
 }
@@ -263,6 +276,8 @@ const LATEST_EVENT_JOIN = `
   )
 `;
 
+// selected_orders 只包含当前页或指定的一笔订单。两个聚合各走 payment_no
+// 索引，避免每次翻页、查详情或补单都把全部历史事件和退款再统计一遍。
 const ORDER_SELECT = `
   SELECT
     p.*,
@@ -291,12 +306,13 @@ const ORDER_SELECT = `
     e.received_at AS receipt_event_received_at,
     e.processed_at AS receipt_event_processed_at,
     e.raw_json AS receipt_event_raw_json
-  FROM payment_attempts p
+  FROM selected_orders p
   LEFT JOIN order_controls c ON c.payment_no = p.payment_no
   LEFT JOIN (
     SELECT payment_no, SUM(refund_amount_fen) AS reserved_refund_fen
     FROM refund_orders
-    WHERE status IN ('CREATED', 'PROCESSING', 'SUCCEEDED')
+    WHERE payment_no IN (SELECT payment_no FROM selected_orders)
+      AND status IN ('CREATED', 'PROCESSING', 'SUCCEEDED')
     GROUP BY payment_no
   ) r ON r.payment_no = p.payment_no
   LEFT JOIN notification_tasks n ON n.payment_no = p.payment_no
@@ -308,19 +324,26 @@ const ORDER_SELECT = `
       SUM(CASE WHEN state = 'REJECTED' THEN 1 ELSE 0 END) AS callback_rejected_times,
       SUM(CASE WHEN state = 'RECEIVED' THEN 1 ELSE 0 END) AS callback_pending_times
     FROM receipt_events
+    WHERE payment_no IN (SELECT payment_no FROM selected_orders)
     GROUP BY payment_no
   ) es ON es.payment_no = p.payment_no
   ${LATEST_EVENT_JOIN}
 `;
 
-async function loadOrder(env, paymentNo) {
-  return env.DB.prepare(`${ORDER_SELECT} WHERE p.payment_no = ?`).bind(paymentNo).first();
+function orderStatement(env, paymentNo) {
+  return env.DB.prepare(`
+    WITH selected_orders AS (SELECT * FROM payment_attempts WHERE payment_no = ?)
+    ${ORDER_SELECT}
+  `).bind(paymentNo);
 }
 
-function publicOrder(row, env) {
+async function loadOrder(env, paymentNo) {
+  return orderStatement(env, paymentNo).first();
+}
+
+function publicOrder(row, env, metadata = parseJson(row?.metadata_json)) {
   if (!row) return null;
   const plugin = tryRuntimeOf(env)?.registry.get(String(row.plugin_code)) ?? null;
-  const metadata = parseJson(row.metadata_json);
   const callback = callbackSummary(row, row.plugin_code, plugin?.manifest.mode === 'channel-notify');
   const notification = notificationSummary(row);
   const order = {
@@ -363,15 +386,14 @@ function publicOrder(row, env) {
     channel_id: Number(metadata.channel_id ?? 0),
     channel_name: String(metadata.channel_name ?? ''),
     provider_callback_url: String(metadata.provider_callback_url ?? ''),
-    listener_source: confirmationSource(row),
+    listener_source: confirmationSource(row, metadata),
   };
   order.actions = resolveOrderActions({ ...row, ...order }, env);
   order.enabled_actions = order.actions.filter((item) => item.enabled).map((item) => item.code);
   return order;
 }
 
-export function confirmationSource(row = {}) {
-  const metadata = parseJson(row.metadata_json);
+export function confirmationSource(row = {}, metadata = parseJson(row.metadata_json)) {
   const raw = parseJson(row.receipt_event_raw_json);
   const eventSource = String(row.receipt_event_source ?? '');
   const eventBaseSource = basePluginCode(eventSource);
@@ -393,19 +415,6 @@ export function confirmationSource(row = {}) {
     processed_at: row.receipt_event_processed_at ?? '',
   };
 }
-
-const EVENT_STATS_JOIN = `
-  LEFT JOIN (
-    SELECT
-      payment_no,
-      COUNT(*) AS callback_times,
-      SUM(CASE WHEN state = 'PROCESSED' THEN 1 ELSE 0 END) AS callback_processed_times,
-      SUM(CASE WHEN state = 'REJECTED' THEN 1 ELSE 0 END) AS callback_rejected_times,
-      SUM(CASE WHEN state = 'RECEIVED' THEN 1 ELSE 0 END) AS callback_pending_times
-    FROM receipt_events
-    GROUP BY payment_no
-  ) es ON es.payment_no = p.payment_no
-`;
 
 function adminOrderWhere(filters) {
   const clauses = [];
@@ -435,7 +444,7 @@ function adminOrderWhere(filters) {
   }
   const latestEventState = { FAILED: 'REJECTED', PROCESSING: 'RECEIVED', SUCCESS: 'PROCESSED' }[filters.callback_status];
   if (filters.callback_status === 'NONE') {
-    clauses.push('COALESCE(es.callback_times, 0) = 0');
+    clauses.push('NOT EXISTS (SELECT 1 FROM receipt_events WHERE payment_no = p.payment_no)');
   } else if (latestEventState) {
     clauses.push(`e.state = '${latestEventState}'`);
   }
@@ -450,26 +459,35 @@ function adminOrderWhere(filters) {
 export async function listAdminOrders(env, input = {}) {
   const filters = normalizeAdminOrderQuery(input, new Set(registryOf(env).codes()));
   const where = adminOrderWhere(filters);
-  const countStatement = env.DB.prepare(`
-    SELECT COUNT(*) AS total
+  const matchingOrders = `
     FROM payment_attempts p
-    ${EVENT_STATS_JOIN}
     ${where.latestEvent ? LATEST_EVENT_JOIN : ''}
     ${where.sql}
+  `;
+  const countStatement = env.DB.prepare(`SELECT COUNT(*) AS total ${matchingOrders}`);
+  const pageStatement = env.DB.prepare(`
+    WITH selected_orders AS MATERIALIZED (
+      SELECT p.* ${matchingOrders}
+      ORDER BY p.created_at DESC
+      LIMIT ? OFFSET ?
+    )
+    ${ORDER_SELECT}
+    ORDER BY p.created_at DESC
   `);
-  const count = await (where.bindings.length
-    ? countStatement.bind(...where.bindings)
-    : countStatement).first();
-  const total = Math.max(0, Number(count?.total ?? 0));
+  const pageQuery = (page) => pageStatement.bind(
+    ...where.bindings, filters.page_size, (page - 1) * filters.page_size,
+  );
+  // D1 按顺序执行同一批语句，计数和列表都能看到过期更新，常规翻页只需一次往返。
+  const [, count, requestedPage] = await env.DB.batch([
+    expireDuePaymentsStatement(env),
+    where.bindings.length ? countStatement.bind(...where.bindings) : countStatement,
+    pageQuery(filters.page),
+  ]);
+  const total = Math.max(0, Number(count.results[0]?.total ?? 0));
   const pageCount = Math.max(1, Math.ceil(total / filters.page_size));
   const page = Math.min(filters.page, pageCount);
-  const offset = (page - 1) * filters.page_size;
-  const { results } = await env.DB.prepare(`
-    ${ORDER_SELECT}
-    ${where.sql}
-    ORDER BY p.created_at DESC
-    LIMIT ? OFFSET ?
-  `).bind(...where.bindings, filters.page_size, offset).all();
+  // 页码越界时仍返回最后一页，只有此时才需要补查。
+  const { results } = total > 0 && page !== filters.page ? await pageQuery(page).all() : requestedPage;
   return {
     results: results.map((row) => publicOrder(row, env)),
     total,
@@ -606,33 +624,36 @@ export function buildOrderTimeline({
 }
 
 export async function adminOrderDetails(env, paymentNo) {
-  const row = await loadOrder(env, paymentNo);
-  if (!row) throw new Error('订单不存在');
-  const [refunds, operations, receiptEvents, notificationTasks] = await Promise.all([
+  const [, payment, refunds, operations, receiptEvents, notificationTasks] = await env.DB.batch([
+    expireDuePaymentsStatement(env),
+    orderStatement(env, paymentNo),
     env.DB.prepare(`
       SELECT refund_no, merchant_refund_no, refund_amount_fen, method, status,
              provider_refund_no, reason, provider_result_json, last_error,
              created_at, updated_at, completed_at
       FROM refund_orders WHERE payment_no = ? ORDER BY created_at DESC
-    `).bind(paymentNo).all(),
+    `).bind(paymentNo),
     env.DB.prepare(`
       SELECT action, reason, result_status, result_message, result_json, created_at
       FROM order_operation_logs WHERE payment_no = ? ORDER BY created_at DESC LIMIT 50
-    `).bind(paymentNo).all(),
+    `).bind(paymentNo),
     env.DB.prepare(`
       SELECT id, source AS receipt_event_source, event_id AS receipt_event_id,
              provider_trade_no, amount_fen, state AS receipt_event_state, reason,
              received_at AS receipt_event_received_at,
              processed_at AS receipt_event_processed_at, raw_json AS receipt_event_raw_json
       FROM receipt_events WHERE payment_no = ? ORDER BY id DESC LIMIT 50
-    `).bind(paymentNo).all(),
+    `).bind(paymentNo),
     env.DB.prepare(`
       SELECT id, notify_url, payload_json, status, attempts, next_attempt_at,
              last_error, sent_at, created_at, updated_at
       FROM notification_tasks WHERE payment_no = ? ORDER BY id DESC
-    `).bind(paymentNo).all(),
+    `).bind(paymentNo),
   ]);
-  const order = publicOrder(row, env);
+  const row = payment.results[0];
+  if (!row) throw new Error('订单不存在');
+  const metadata = parseJson(row.metadata_json);
+  const order = publicOrder(row, env, metadata);
   const refundRows = refunds.results.map((refund) => ({
     ...refund,
     refund_amount_fen: Number(refund.refund_amount_fen),
@@ -646,7 +667,7 @@ export async function adminOrderDetails(env, paymentNo) {
   const eventRows = receiptEvents.results.map((event) => ({
     id: Number(event.id),
     kind: registryOf(env).get(String(row.plugin_code))?.manifest.mode === 'channel-notify' ? 'listener' : 'callback',
-    source: confirmationSource({ ...row, ...event }),
+    source: confirmationSource(event, metadata),
     event_id: String(event.receipt_event_id ?? ''),
     provider_trade_no: String(event.provider_trade_no ?? ''),
     amount_fen: Number(event.amount_fen ?? 0),
@@ -679,7 +700,7 @@ export async function adminOrderDetails(env, paymentNo) {
   const callbackEvents = eventRows.filter((event) => event.kind === 'callback');
   const result = {
     order,
-    metadata: parseJson(row.metadata_json),
+    metadata,
     refunds: refundRows,
     operations: operationRows,
     receipt_events: listenerEvents,

@@ -29,7 +29,7 @@ import {
   writePlainJsonSetting,
 } from '../runtime-settings.js';
 import {
-  adminOrderDetails, listAdminOrders, performAdminOrderAction, performEpayRefund,
+  adminOrderDetails, expireDuePayments, listAdminOrders, performAdminOrderAction, performEpayRefund,
 } from '../order-actions.js';
 import {
   CHANNEL_TEST_ALIPAY_PRODUCTS, CHANNEL_TEST_DEVICES, CHANNEL_TEST_WECHAT_PRODUCTS,
@@ -458,15 +458,6 @@ async function runtimeSiteConfig(env) {
   return normalized;
 }
 
-async function expireDuePayments(env) {
-  const now = timestamp();
-  return env.DB.prepare(`
-    UPDATE payment_attempts
-    SET status = 'EXPIRED', updated_at = ?
-    WHERE status IN ('PENDING', 'PAYING') AND expires_at <= ?
-  `).bind(now, now).run();
-}
-
 function expiringAt(seconds) {
   return new Date(Date.now() + Math.max(60, Math.min(86_400, Number(seconds ?? 300))) * 1000).toISOString();
 }
@@ -715,12 +706,13 @@ async function pluginSetup(env, fields, channel, paymentNo) {
   const { registry } = runtimeOf(env);
   // 收银台要把收款码渲染出来，得补水；但一次只渲染这一个插件的那一张，
   // 没必要连带解开其它插件的图片。
-  const allConfig = await runtimePluginConfigWithAssets(env, channel.plugin_code);
+  const [allConfig, siteConfig] = await Promise.all([
+    runtimePluginConfigWithAssets(env, channel.plugin_code), runtimeSiteConfig(env),
+  ]);
   if (!pluginEnabled(registry, allConfig, plugin.manifest.code)) throw new Error(`${plugin.manifest.name}已停用`);
   const config = configForPlugin(allConfig, plugin.manifest.code);
   const missing = missingPluginFields(registry, allConfig, plugin.manifest.code);
   if (missing.length) throw new Error(`${plugin.manifest.name}缺少原配置字段：${missing.join('、')}`);
-  const siteConfig = await runtimeSiteConfig(env);
   const expireMinutes = channelExpireMinutes(channel, siteConfig.order_expire_minutes);
   const expiresAt = expiringAt(expireMinutes * 60);
   const receiptSetup = plugin.manifest.mode === 'channel-notify'
@@ -1670,7 +1662,7 @@ async function watcherBootstrap(request, env) {
  */
 async function alertConfigApi(request, env) {
   if (!await isAdminSession(request, env)) return unauthorized();
-  const secret = settingsEncryptionSecret(env) || String(env.EPAY_KEY ?? '');
+  const secret = settingsEncryptionSecret(env) || (await withRuntimeKeys(env)).EPAY_KEY;
   if (request.method === 'GET') {
     return jsonResponse({ config: publicAlertConfig(await readAlertConfig(env, secret)) });
   }
@@ -2564,14 +2556,8 @@ function cashierApiResponse(data, status = 200) {
 /**
  * 这一行订单此刻对外该显示成什么状态——只读，不写库。
  *
- * 收银台的两个公开接口以前每次都先跑一遍 expireDuePayments()，那是一条
- * `UPDATE payment_attempts WHERE status IN (...) AND expires_at <= ?` 的全表写：
- * 现有索引前导列是 plugin_code，这条语句用不上，只能全表扫；而且写要落到 D1 主库，
- * 没法走读副本。偏偏它挂在收银台状态轮询这条最热的路径上，每个盯着二维码的付款人
- * 都在持续触发它，订单表越大越慢。
- *
- * 置位本来就不归这两个接口管——cron 的过期扫描才是权威。所以这里只按读到的这一行
- * 就地判断，让前端早几十秒看到"已超时"，库由 cron 去改。
+ * 收银台上下文、订单详情和轮询只需判断这一笔订单。到期状态由定时任务落库，
+ * 避免每次打开收银台或轮询时都在 D1 主库执行一次过期更新。
  */
 function effectivePaymentStatus(payment, now = timestamp()) {
   const status = String(payment?.status ?? '');
@@ -2708,19 +2694,21 @@ function publicPresentation(presentation, serverTime = 0) {
 
 async function cashierContextApi(request, env) {
   try {
-    await expireDuePayments(env);
     const bizNo = String(new URL(request.url).searchParams.get('biz_no') ?? '').trim();
     if (!bizNo) throw new Error('biz_no 不能为空');
     const payment = await env.DB.prepare(
       'SELECT * FROM payment_attempts WHERE external_order_no = ?',
     ).bind(bizNo).first();
     if (!payment) return cashierApiResponse('业务单不存在', 404);
-    const siteConfig = await runtimeSiteConfig(env);
     const metadata = parseJson(payment.metadata_json);
-    const status = cashierStatus(payment.status);
-    const canPay = payment.status !== 'PAID'
-      && payment.status !== 'CLOSED'
-      && new Date(payment.expires_at).getTime() > Date.now();
+    const effective = effectivePaymentStatus(payment);
+    const status = cashierStatus(effective);
+    const canPay = !['PAID', 'CLOSED', 'EXPIRED'].includes(effective)
+      && Date.parse(payment.expires_at) > Date.now();
+    const [siteConfig, methods] = await Promise.all([
+      runtimeSiteConfig(env),
+      canPay ? availableCashierMethods(env, Number(payment.expected_amount_fen), metadata.epay_type) : [],
+    ]);
     return cashierApiResponse({
       biz_order: {
         biz_no: payment.external_order_no,
@@ -2755,14 +2743,8 @@ async function cashierContextApi(request, env) {
         settle_status: 1,
         settle_type: 4,
       },
-      active_pay_order: activeCashierPayment(payment, metadata),
-      available_pay_types: canPay
-        ? await availableCashierMethods(
-          env,
-          Number(payment.expected_amount_fen),
-          metadata.epay_type,
-        )
-        : [],
+      active_pay_order: activeCashierPayment({ ...payment, status: effective }, metadata),
+      available_pay_types: methods,
       can_pay: canPay,
       public_config: cashierPublicConfig(siteConfig),
     });
@@ -2864,7 +2846,7 @@ async function signedMerchantReturnUrl(payment, metadata, env) {
   };
   if (metadata.param) payload.param = metadata.param;
   if (metadata.buyer) payload.buyer = metadata.buyer;
-  payload.sign = await signEpayV1(payload, env.EPAY_KEY);
+  payload.sign = await signEpayV1(payload, (await withRuntimeKeys(env)).EPAY_KEY);
   return appendQuery(metadata.return_url, payload);
 }
 
@@ -2875,12 +2857,13 @@ async function cashierPayOrderApi(request, env) {
       'SELECT * FROM payment_attempts WHERE payment_no = ?',
     ).bind(payNo).first();
     if (!payment || payment.plugin_code === 'cashier') return cashierApiResponse('支付单不存在', 404);
-    const siteConfig = await runtimeSiteConfig(env);
     const metadata = parseJson(payment.metadata_json);
-    const presentation = publicPresentation(
-      await presentationForPayer(env, payment.plugin_code, metadata.presentation),
-      Math.floor(Date.now() / 1_000),
-    );
+    const [siteConfig, paymentPresentation, returnUrl] = await Promise.all([
+      runtimeSiteConfig(env),
+      presentationForPayer(env, payment.plugin_code, metadata.presentation),
+      signedMerchantReturnUrl(payment, metadata, env),
+    ]);
+    const presentation = publicPresentation(paymentPresentation, Math.floor(Date.now() / 1_000));
     const status = cashierStatus(effectivePaymentStatus(payment));
     return cashierApiResponse({
       order: {
@@ -2894,7 +2877,7 @@ async function cashierPayOrderApi(request, env) {
         created_at: payment.created_at,
         expire_at: payment.expires_at,
         updated_at: payment.updated_at,
-        return_url: await signedMerchantReturnUrl(payment, metadata, env),
+        return_url: returnUrl,
       },
       merchant: {
         merchant_id: 1,
@@ -2922,7 +2905,7 @@ async function cashierPayOrderStatusApi(request, env) {
   try {
     const payNo = String(new URL(request.url).searchParams.get('pay_no') ?? '').trim();
     const payment = await env.DB.prepare(
-      'SELECT * FROM payment_attempts WHERE payment_no = ?',
+      'SELECT payment_no, status, paid_at, updated_at, expires_at FROM payment_attempts WHERE payment_no = ?',
     ).bind(payNo).first();
     if (!payment) return cashierApiResponse('支付单不存在', 404);
     const effective = effectivePaymentStatus(payment);
@@ -2954,7 +2937,6 @@ function legacyPaymentPage(request, paymentNo) {
 
 async function listOrders(request, env) {
   if (!await isAdminSession(request, env)) return unauthorized();
-  await expireDuePayments(env);
   const search = Object.fromEntries(new URL(request.url).searchParams.entries());
   const result = await listAdminOrders(env, search);
   return jsonResponse({
@@ -2983,7 +2965,6 @@ async function orderDetailsApi(request, env, paymentNo) {
       ]);
       return jsonResponse({ ok: true, message: '订单及关联记录已删除', payment_no: paymentNo });
     }
-    await expireDuePayments(env);
     return jsonResponse(await adminOrderDetails(env, paymentNo));
   } catch (error) {
     return jsonResponse({ ok: false, error: String(error.message ?? error) }, request.method === 'GET' ? 404 : 400);
@@ -3315,7 +3296,10 @@ async function pluginConfigApi(request, env) {
       return jsonResponse({ form });
     }
     const { payload, cacheStatus } = await cachedPluginConfigPayload(env, { summary: query.get('view') === 'summary' });
-    const response = jsonResponse(payload);
+    // 只在使用文档页传输教程。保留旧页面默认响应，不修改缓存对象。
+    const response = jsonResponse(query.get('docs') === '0'
+      ? { ...payload, results: payload.results.map(({ docs, ...plugin }) => plugin) }
+      : payload);
     response.headers.set('x-edgepay-cache', cacheStatus);
     return response;
   }
@@ -3477,11 +3461,16 @@ async function siteConfigApi(request, env) {
   const publicBaseUrl = String(env.PUBLIC_BASE_URL ?? new URL(request.url).origin);
   const contactUrl = new URL('/contact', publicBaseUrl).toString();
   const platform = deploymentPlatform(env);
+  // 文档页只加载各入口地址和随安装包下发的文档，省去头像、二维码和收银台配置。
+  const includeConfig = request.method === 'GET' && new URL(request.url).searchParams.get('view') !== 'docs';
+  const [keys, siteConfig] = await Promise.all([
+    withRuntimeKeys(env), includeConfig ? runtimeSiteConfig(env) : null,
+  ]);
   // Makers 没有 Cron：给的是包含收款轮询在内的完整 tick 地址，用户只需要配这一个定时任务。
   const triggerUrl = (path) => {
-    if (!String(env.POLL_TRIGGER_TOKEN ?? '')) return '';
+    if (!keys.POLL_TRIGGER_TOKEN) return '';
     const url = new URL(path, publicBaseUrl);
-    url.searchParams.set('token', String(env.POLL_TRIGGER_TOKEN));
+    url.searchParams.set('token', keys.POLL_TRIGGER_TOKEN);
     return url.toString();
   };
   const pollTriggerUrl = triggerUrl(platform === 'makers' ? '/internal/tick' : '/internal/receipt-poll');
@@ -3489,7 +3478,11 @@ async function siteConfigApi(request, env) {
   const tickTriggerUrl = triggerUrl('/internal/tick');
   if (request.method === 'GET') {
     return jsonResponse({
-      config: await runtimeSiteConfig(env),
+      ...(includeConfig ? { config: siteConfig } : {
+        plugin_docs: runtimeOf(env).registry.manifests()
+          .filter((plugin) => plugin.docs)
+          .map(({ code, name, docs }) => ({ code, name, docs })),
+      }),
       contact_url: contactUrl,
       poll_trigger_url: pollTriggerUrl,
       tick_trigger_url: tickTriggerUrl,
@@ -3793,10 +3786,27 @@ export function isCashierShellPath(pathname) {
     || /^\/payment\/(?:p_[a-z0-9]+|entry\/error)$/u.test(pathname);
 }
 
+// 第一张验证码随登录页发送。每次都生成新图和对应的 HttpOnly Cookie，
+// 不复用模板的 ETag 或条件请求，手动刷新仍走 /admin/captcha。
+async function adminLoginPage(request, env) {
+  const template = await fetchBundledAsset(new Request(new URL('/admin-login.html', request.url)));
+  if (!env.ADMIN_TOKEN) return template;
+  const captcha = await adminCaptchaResponse(env);
+  const src = `data:image/svg+xml;base64,${btoa(await captcha.text())}`;
+  return new Response((await template.text()).replace('src="/admin/captcha"', `src="${src}"`), {
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'set-cookie': captcha.headers.get('set-cookie'),
+    },
+  });
+}
+
 async function adminLogin(request, env) {
   if (request.method === 'GET') {
     if (await isAdminSession(request, env)) return Response.redirect(new URL('/admin/site', request.url), 303);
-    return fetchBundledAsset(new Request(new URL('/admin-login.html', request.url), request));
+    return adminLoginPage(request, env);
   }
   if (request.method !== 'POST') return adminLoginRedirect(request);
   let result;
@@ -3904,16 +3914,18 @@ async function adminLogout(request, env) {
   return adminRedirectWithCookie(new URL('/admin/login', request.url), clearAdminSession());
 }
 
+// 在使用轮换密钥的路由内加载。HTML、静态资源、登录和状态查询不依赖支付密钥。
+// 管理台会话和验证码继续使用 ADMIN_TOKEN，设置页在验证会话后并行加载密钥。
 async function route(request, env, ctx) {
   const url = new URL(request.url); const { pathname } = url;
   if (pathname === '/health') return jsonResponse({ ok: true, service: 'payment-service', protocol: 'epay-v1', time: timestamp() });
-  if ((pathname === '/submit' || pathname === '/submit.php')) return epaySubmit(request, env);
-  if ((pathname === '/mapi' || pathname === '/mapi.php') && request.method === 'POST') return epayMapi(request, env);
+  if ((pathname === '/submit' || pathname === '/submit.php')) return epaySubmit(request, await withRuntimeKeys(env));
+  if ((pathname === '/mapi' || pathname === '/mapi.php') && request.method === 'POST') return epayMapi(request, await withRuntimeKeys(env));
   if (pathname === '/api/wechat/oauth/callback' && request.method === 'GET') {
-    return wechatOauthCallback(request, env);
+    return wechatOauthCallback(request, await withRuntimeKeys(env));
   }
   if (pathname === '/api/cashier/context' && request.method === 'GET') return cashierContextApi(request, env);
-  if (pathname === '/api/cashier/confirm' && request.method === 'POST') return cashierConfirmApi(request, env);
+  if (pathname === '/api/cashier/confirm' && request.method === 'POST') return cashierConfirmApi(request, await withRuntimeKeys(env));
   if (pathname === '/api/cashier/pay-order' && request.method === 'GET') return cashierPayOrderApi(request, env);
   if (pathname === '/api/cashier/pay-order-status' && request.method === 'GET') {
     return cashierPayOrderStatusApi(request, env);
@@ -3921,24 +3933,24 @@ async function route(request, env, ctx) {
   if (pathname === '/api/contact' && request.method === 'GET') return contactConfigApi(env);
   if (pathname === '/api/home' && request.method === 'GET') return homeApi(env);
   if (pathname === '/api/license/attest' && request.method === 'POST') return licenseAttestationApi(request, env);
-  if (pathname === '/api/watcher/snapshot' && request.method === 'GET') return watcherSnapshot(request, env);
+  if (pathname === '/api/watcher/snapshot' && request.method === 'GET') return watcherSnapshot(request, await withRuntimeKeys(env));
   const watcherDiscoveryMatch = pathname.match(
     /^\/api\/watcher\/discoveries\/([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/iu,
   );
   if (watcherDiscoveryMatch && request.method === 'POST') {
-    return watcherDiscoveryReport(request, env, watcherDiscoveryMatch[1]);
+    return watcherDiscoveryReport(request, await withRuntimeKeys(env), watcherDiscoveryMatch[1]);
   }
-  if (pathname === '/api/watcher/bootstrap' && request.method === 'POST') return watcherBootstrap(request, env);
-  if (pathname === '/api/watcher/alert' && request.method === 'POST') return watcherAlertApi(request, env);
-  if (pathname === '/api/watcher/yyb-login' && request.method === 'POST') return watcherYybLoginApi(request, env);
-  if (pathname === '/internal/receipt-poll') return receiptPollTrigger(request, env, ctx);
-  if (pathname === '/internal/tick') return scheduledTickTrigger(request, env, ctx);
+  if (pathname === '/api/watcher/bootstrap' && request.method === 'POST') return watcherBootstrap(request, await withRuntimeKeys(env));
+  if (pathname === '/api/watcher/alert' && request.method === 'POST') return watcherAlertApi(request, await withRuntimeKeys(env));
+  if (pathname === '/api/watcher/yyb-login' && request.method === 'POST') return watcherYybLoginApi(request, await withRuntimeKeys(env));
+  if (pathname === '/internal/receipt-poll') return receiptPollTrigger(request, await withRuntimeKeys(env), ctx);
+  if (pathname === '/internal/tick') return scheduledTickTrigger(request, await withRuntimeKeys(env), ctx);
   if (pathname === '/api/pay/' || pathname === '/api/pay') return new Response('not_found', { status: 404 });
-  if ((pathname === '/api' || pathname === '/api.php')) return epayApi(request, env);
+  if ((pathname === '/api' || pathname === '/api.php')) return epayApi(request, await withRuntimeKeys(env));
   const channelMatch = pathname.match(/^\/api\/pay\/(\d+)\/notify$/u);
-  if (channelMatch) return channelNotify(request, env, ctx, channelMatch[1]);
+  if (channelMatch) return channelNotify(request, await withRuntimeKeys(env), ctx, channelMatch[1]);
   const callbackMatch = pathname.match(/^\/api\/pay\/(p_[a-z0-9]+)\/callback$/u);
-  if (callbackMatch) return paymentCallback(request, env, ctx, callbackMatch[1]);
+  if (callbackMatch) return paymentCallback(request, await withRuntimeKeys(env), ctx, callbackMatch[1]);
   const payMatch = pathname.match(/^\/pay\/(p_[a-z0-9]+)$/u);
   if (payMatch && request.method === 'GET') return legacyPaymentPage(request, payMatch[1]);
   if (
@@ -3955,6 +3967,9 @@ async function route(request, env, ctx) {
   if (pathname === '/admin/logout') return adminLogout(request, env);
   if (pathname === '/dashboard.html' || pathname === '/admin-login.html') {
     return new Response('not_found', { status: 404 });
+  }
+  if (pathname.startsWith('/admin/api/') && request.method !== 'GET' && pathname !== '/admin/api/site') {
+    env = await withRuntimeKeys(env);
   }
   if (pathname === '/admin/api/orders' && request.method === 'GET') return listOrders(request, env);
   const adminOrderMatch = pathname.match(/^\/admin\/api\/orders\/([A-Za-z0-9_-]+)$/u);
@@ -3994,8 +4009,9 @@ async function route(request, env, ctx) {
   const adminChannelTestMatch = pathname.match(/^\/admin\/api\/channels\/(\d+)\/test$/u);
   if (adminChannelTestMatch) return channelTestApi(request, env, adminChannelTestMatch[1]);
   if (pathname === '/admin' || pathname === '/admin/') {
-    if (!await isAdminSession(request, env)) return adminLoginRedirect(request);
-    return Response.redirect(new URL('/admin/site', request.url), 303);
+    const loggedIn = await isAdminSession(request, env);
+    if (request.method === 'GET') return loggedIn ? adminDashboard(request, env) : adminLoginPage(request, env);
+    return loggedIn ? Response.redirect(new URL('/admin/site', request.url), 303) : adminLoginRedirect(request);
   }
   if (/^\/admin\/(?:status|site|plugins|channels|alerts|orders|keys|docs)$/u.test(pathname)) {
     if (!await isAdminSession(request, env)) return adminLoginRedirect(request);
@@ -4124,7 +4140,7 @@ export function createHandlers(runtime) {
   const prepare = async (env) => withRuntime(await withRuntimeKeys(env), runtime);
   return {
     async fetch(request, env, ctx) {
-      try { return await route(request, await prepare(env), ctx); }
+      try { return await route(request, withRuntime(env, runtime), ctx); }
       catch (error) {
         console.error('request_failed', { path: new URL(request.url).pathname, message: String(error.message ?? error) });
         return jsonResponse({ error: 'internal_error' }, 500);

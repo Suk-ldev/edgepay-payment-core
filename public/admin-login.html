@@ -6,7 +6,40 @@
     <meta name="theme-color" content="#242424" />
     <title>EdgePay · 管理后台登录</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css" />
+    <style>
+      :root { color-scheme:dark; }
+      * { box-sizing:border-box; }
+      html { scroll-behavior:smooth; }
+      body { margin:0; min-width:320px; }
+      button { padding:8px 11px; border-radius:6px; color:#f5f6f8; font:inherit; cursor:pointer; }
+      button:hover { color:#6f9cff; }
+      input { padding:10px; border-radius:6px; font:inherit; }
+      .ui-login-page { display:grid; min-height:100svh; place-items:center; padding:20px; overflow-anchor:none; background:#242424; color:#d6d6d6; font-family:Inter,"Microsoft YaHei",system-ui,sans-serif; }
+      .ui-login-card { display:flex; width:min(1000px,calc(100vw - 40px)); height:500px; overflow:hidden; background:#242424; box-shadow:0 0 9px 1px #111; }
+      .ui-login-banner { position:relative; width:650px; padding:30px; overflow:hidden; }
+      .ui-banner-brand { display:flex; align-items:center; gap:8px; color:#367af0; font-size:16px; font-weight:700; }
+      .ui-logo-mark { display:grid; width:58px; height:28px; place-items:center; color:#00bb9e; font-size:28px; font-weight:900; letter-spacing:-.18em; line-height:1; }
+      .ui-banner-brand .ui-logo-mark { width:60px; color:#00bb9e; }
+      .ui-login-art { position:absolute; right:22px; bottom:25px; left:35px; width:590px; max-width:calc(100% - 55px); height:auto; filter:drop-shadow(0 12px 12px #0002); animation:ui-art-float 5s ease-in-out infinite; }
+      .ui-login-form-panel { display:flex; width:350px; min-height:500px; padding:40px 30px 30px; align-items:center; }
+      .ui-login-form { width:100%; margin:0; }
+      .ui-input { display:flex; height:34px; margin-bottom:32px; align-items:center; gap:10px; padding:0 12px; color:#a4a4a4; background:#363636; }
+      .ui-input-icon { display:grid; width:18px; flex:0 0 18px; place-items:center; color:#a8a8a8; line-height:1; }
+      .ui-input-icon svg,.ui-eye svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+      .ui-input input { width:100%; min-width:0; border:0; outline:0; color:#e7e7e7; background:transparent; font-size:14px; }
+      .ui-input input::placeholder { color:#9a9a9a; }
+      .ui-eye { display:grid; width:30px; height:30px; flex:0 0 30px; margin-left:auto; place-items:center; padding:0; border:0; color:#a8a8a8; background:transparent; opacity:.8; }
+      .ui-eye:hover,.ui-eye[aria-pressed="true"] { color:#fff; border:0; opacity:1; }
+      .ui-captcha-row { display:grid; grid-template-columns:1fr 110px; gap:12px; align-items:start; }
+      .ui-captcha-row .ui-input { margin-bottom:0; }
+      .ui-captcha { height:32px; overflow:hidden; border:0; background:#dedede; cursor:pointer; padding:0; }.ui-captcha img { display:block; width:110px; height:32px; }
+      .ui-login-error { min-height:38px; margin:10px 0 20px; color:#f07878; visibility:hidden; font-size:12px; line-height:1.5; }
+      .ui-login-error.visible { visibility:visible; }
+      .ui-login-submit { width:100%; height:36px; border:0; color:#fff; background:#367bf6; cursor:pointer; font-size:14px; transition:background .18s,transform .18s; }
+      .ui-login-submit:hover { background:#1e66dc; transform:translateY(-1px); }
+      @keyframes ui-art-float { 0%,100% { transform:translateY(0); } 50% { transform:translateY(-7px); } }
+      @media (max-width:800px) { .ui-login-card { width:min(500px,calc(100vw - 28px)); height:auto; }.ui-login-banner { display:none; }.ui-login-form-panel { width:100%; min-height:450px; } }
+    </style>
   </head>
   <body class="ui-login-page">
     <main class="ui-login-card">

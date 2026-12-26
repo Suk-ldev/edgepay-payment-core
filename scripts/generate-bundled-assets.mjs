@@ -120,7 +120,15 @@ async function generate() {
     const extension = path.extname(full).toLowerCase();
     let bytes = await readFile(full);
     if (extension === '.html') {
-      bytes = Buffer.from(fingerprintHtmlReferences(bytes.toString('utf8'), fingerprints), 'utf8');
+      let html = bytes.toString('utf8');
+      if (relative === '/admin-login.html') {
+        // 刷新验证码、密码显隐和错误提示只需要这一小段脚本，慢连接下随表单一次送达。
+        const script = await readFile(path.join(root, 'admin-login.js'), 'utf8');
+        if (/<\/script/iu.test(script)) throw new Error('登录脚本含有 HTML 结束标签');
+        html = html.replace('<script type="module" src="/admin-login.js"></script>',
+          () => `<script type="module">${script}</script>`);
+      }
+      bytes = Buffer.from(fingerprintHtmlReferences(html, fingerprints), 'utf8');
     }
     const type = MIME_TYPES[extension] ?? 'application/octet-stream';
     const hash = createHash('sha256').update(bytes).digest('hex');
