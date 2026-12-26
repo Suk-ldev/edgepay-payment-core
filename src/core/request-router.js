@@ -3328,7 +3328,7 @@ async function pluginConfigApi(request, env) {
     const hasInstanceName = typeof body.instance_name === 'string';
     if (!hasValues && !hasEnabled && !hasInstanceName) throw new Error('没有可保存的插件配置');
     // 副本的存在性由配置说了算。编码是能猜出来的，不该靠猜就凭空多出一个账号位。
-    // 一律按骨架读：前端没改动的图片以占位符透传，改动的图直接换值；两种情况都
+    // 按骨架读，前端省略未改动的图片（旧版传占位符），改动的图直接换值。两种情况都
     // 不需要解开现图——占位符算"字段存在"，资产行的清理由 splitPluginConfigAssets
     // 按"新值进了 assets、旧键不在 retained"完成。远端库上一张图一个方向十几秒，
     // 插件保存里就不该有任何一次图片往返。
@@ -3346,18 +3346,10 @@ async function pluginConfigApi(request, env) {
         if (!(field.key in values)) continue;
         const raw = values[field.key];
         if (field.secret && String(raw ?? '').trim() === '') continue;
-        // 图片字段收到资产占位符 = 前端判定"没有改动"，保留现值即可。
-        // 当前值本来就是占位符（未补水）或真值，都不用动，资产行原样保留。
+        // 兼容旧页面的“未改动”标记。保留原字段，避免把空值或尚未拆分的内联图片
+        // 写成没有对应资产行的占位符。显式清空和上传仍由下面的校验处理。
         if (field.type === 'image' && String(raw ?? '') === ASSET_VALUE_MARKER) continue;
         current[field.key] = normalizedAdminField(field, raw);
-      }
-    }
-    // 保留现值的图片字段以占位符落盘：不解开真值再原样写回（远端库上一张图
-    // 一个方向就是十几秒），拆分后资产行自然命中"未变化"不重写。
-    for (const field of plugin.manifest.adminFields) {
-      if (field.type === 'image' && values && field.key in values
-        && String(values[field.key] ?? '') === ASSET_VALUE_MARKER) {
-        current[field.key] = ASSET_VALUE_MARKER;
       }
     }
     config[plugin.manifest.code] = current;
@@ -3374,7 +3366,12 @@ async function pluginConfigApi(request, env) {
     return jsonResponse({
       ok: true,
       form: adminPluginForms(registry, config).find((form) => form.code === plugin.manifest.code),
-      plugin: publicPluginList(registry, config).find((item) => item.code === plugin.manifest.code),
+      // 此处已按基础插件校验权益，也已检查副本是否存在。返回与列表相同的公开状态。
+      plugin: {
+        ...publicPluginList(registry, config).find((item) => item.code === plugin.manifest.code),
+        licensed: true,
+        installed: true,
+      },
     });
   } catch (error) {
     return jsonResponse({ ok: false, error: String(error.message ?? error) }, errorHttpStatus(error));

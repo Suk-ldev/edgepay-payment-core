@@ -181,7 +181,8 @@ export async function verifyAdminLogin(request, env, nowMilliseconds = Date.now(
     && equalText(password, env.ADMIN_TOKEN)
     && await verifyCaptcha(request, env.ADMIN_TOKEN, captcha);
   if (verified) {
-    await clearLoginLimit(env, identity);
+    // 首次正常登录没有失败记录，省去一次空删除。已有记录仍按原规则清除。
+    if (existing) await clearLoginLimit(env, identity);
     return { ok: true, locked: false, retryAfterSeconds: 0, remainingAttempts: ADMIN_LOGIN_MAX_FAILURES };
   }
   const withinWindow = Number(existing?.updated_at ?? 0) > now - ADMIN_LOGIN_WINDOW_SECONDS;

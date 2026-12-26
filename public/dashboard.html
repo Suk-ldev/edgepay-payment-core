@@ -22,8 +22,10 @@
         if (!Object.hasOwn(routes, section)) return;
         const path = '/admin/api/' + routes[section];
         const controller = new AbortController();
+        const deadline = Date.now() + 45_000;
+        const timeout = setTimeout(() => controller.abort(), 45_000);
         const response = fetch(path, { credentials: 'same-origin', signal: controller.signal }).catch(() => null);
-        window.edgepayInitialRead = { path, controller, response };
+        window.edgepayInitialRead = { path, controller, response, deadline, timeout };
       })();
     </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />

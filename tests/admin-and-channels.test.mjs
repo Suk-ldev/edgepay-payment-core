@@ -56,8 +56,10 @@ function memoryLoginDb() {
 
 test('管理员登录建立 HTTP-only 签名会话', async () => {
   const limits = new Map();
+  const statements = [];
   const DB = {
     prepare(sql) {
+      statements.push(sql.trim().split(/\s+/u)[0]);
       return {
         values: [],
         bind(...values) { this.values = values; return this; },
@@ -83,6 +85,7 @@ test('管理员登录建立 HTTP-only 签名会话', async () => {
     body: new URLSearchParams({ username, password, captcha: captchaValue }).toString(),
   });
   assert.equal(await verifyLoginPassword(loginRequest('test-admin-token'), env), true);
+  assert.deepEqual(statements, ['SELECT'], '没有历史失败记录的成功登录只需查询一次');
   assert.equal(await verifyLoginPassword(loginRequest('test-admin-token', ' admin ', ` ${captcha.toLowerCase()} `), env), true);
   assert.equal(await verifyLoginPassword(loginRequest('wrong'), env), false);
   let locked;
@@ -92,6 +95,8 @@ test('管理员登录建立 HTTP-only 签名会话', async () => {
   assert.equal((await verifyAdminLogin(loginRequest('test-admin-token'), env)).locked, true);
   const unlocked = await verifyAdminLogin(loginRequest('test-admin-token'), env, Date.now() + 601_000);
   assert.equal(unlocked.ok, true);
+  assert.deepEqual(statements.slice(-2), ['SELECT', 'DELETE']);
+  assert.equal(limits.size, 0);
   const cookie = await createAdminSession(env);
   const session = cookie.split(';', 1)[0];
   assert.equal(await isAdminSession(new Request('https://pay.example/admin', { headers: { cookie: session } }), env), true);

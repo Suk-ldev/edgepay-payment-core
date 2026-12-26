@@ -53,21 +53,11 @@ function safeFooterFragment(html) {
   return template.content;
 }
 
-function cashierConfigEndpoint() {
-  const cashier = location.pathname.match(/^\/cashier\/([^/]+)$/u);
-  if (cashier) return `/api/cashier/context?biz_no=${encodeURIComponent(decodeURIComponent(cashier[1]))}`;
-  const payment = location.pathname.match(/^\/payment\/(p_[a-z0-9]+)$/u);
-  if (payment) return `/api/cashier/pay-order?pay_no=${encodeURIComponent(payment[1])}`;
-  return '';
-}
-
-async function loadCashierCustomization() {
-  const endpoint = cashierConfigEndpoint();
-  if (!endpoint) return;
-  const response = await fetch(endpoint, { credentials: 'same-origin' });
-  if (!response.ok) return;
-  const payload = await response.json();
-  const config = payload?.data?.public_config ?? {};
+let removeFooter;
+document.addEventListener('edgepay:cashier-config', ({ detail: config }) => {
+  removeFooter?.();
+  removeFooter = null;
+  if (!config) return;
   if (config.title) document.title = String(config.title);
   const html = String(config.cashier_footer_html ?? '').trim();
   if (!html) return;
@@ -85,7 +75,10 @@ async function loadCashierCustomization() {
   mount();
   const observer = new MutationObserver(mount);
   observer.observe(document.querySelector('#app'), { childList: true, subtree: true });
-  setTimeout(() => observer.disconnect(), 30_000);
-}
-
-loadCashierCustomization().catch(() => {});
+  const timer = setTimeout(() => observer.disconnect(), 30_000);
+  removeFooter = () => {
+    clearTimeout(timer);
+    observer.disconnect();
+    footer.remove();
+  };
+});

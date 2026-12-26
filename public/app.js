@@ -227,36 +227,51 @@ function showNotice(message, state = 'ok') {
 }
 
 async function request(path, { signal, initial, ...options } = {}) {
-  // 只中止离开栏目时仍在等待的首屏读取和轮询，写操作及其后续刷新沿用原生页面导航。
+  // 首屏、轮询和订单列表读取可随切页中止，写操作不随筛选变化取消。
   const action = !signal && path !== '/admin/api/version';
   if (action) pendingActions += 1;
   const controller = initial?.controller ?? new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
-  const timeout = setTimeout(abort, 45_000);
-  try {
-    const response = initial ? await initial.response : await fetch(path, {
-      credentials: 'same-origin',
-      signal: controller.signal,
-      ...options,
-      headers: {
-        ...(options.body ? { 'content-type': 'application/json' } : {}),
-        ...(options.headers ?? {}),
-      },
-    });
+  // 首屏在 HTML 头部就开始读取。静态资源下载和一次回退读取共用原有的 45 秒期限。
+  if (initial) clearTimeout(initial.timeout);
+  const remaining = initial?.deadline == null ? 45_000 : initial.deadline - Date.now();
+  const timeout = setTimeout(abort, Math.max(0, remaining));
+  const check = () => {
     if (signal?.aborted) throw signal.reason;
+    if (initial?.deadline != null && Date.now() >= initial.deadline) abort();
     if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
-    // 提前读取遇到网络错误或网关故障时退回普通 GET 一次。鉴权失败和主动切页不重试。
-    if (initial && (!response || response.status >= 500)) return request(path, { signal });
-    if (response.status === 401) {
-      location.replace('/admin/login');
-      throw new Error('unauthorized');
+  };
+  try {
+    check();
+    // 只有首屏的 GET 预读可以在网络失败时回退一次。写请求永远不自动重发。
+    const canRetry = initial && !options.method && !options.body;
+    for (let attempt = 0; ; attempt += 1) {
+      const early = initial && attempt === 0;
+      const response = early ? await initial.response : await fetch(path, {
+        credentials: 'same-origin',
+        signal: controller.signal,
+        ...options,
+        headers: {
+          ...(options.body ? { 'content-type': 'application/json' } : {}),
+          ...(options.headers ?? {}),
+        },
+      });
+      check();
+      if (early && canRetry && (!response || response.status >= 500)) {
+        response?.body?.cancel().catch(() => {});
+        continue;
+      }
+      if (response.status === 401) {
+        location.replace('/admin/login');
+        throw new Error('unauthorized');
+      }
+      const payload = await response.json().catch(() => null);
+      check();
+      if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
+      if (payload !== null) return payload;
+      if (!early || !canRetry) throw new Error('响应不完整，请刷新后确认');
     }
-    const payload = await response.json().catch(() => null);
-    if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
-    if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
-    if (initial && payload === null) return request(path, { signal });
-    return payload ?? {};
   } catch (error) {
     if (signal?.aborted) throw error;
     if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
@@ -951,10 +966,63 @@ function orderRequestPath() {
   return `/admin/api/orders?${search.toString()}`;
 }
 
-async function loadOrders() {
+let pendingOrderRead = null;
+
+function cancelOrderRead() {
+  const previous = pendingOrderRead;
+  pendingOrderRead = null;
+  previous?.controller?.abort();
+}
+
+function loadFirstOrderPage() {
+  orderQuery.page = 1;
+  // 新条件的页数还未知，不能沿用上一组查询的页码跳转。
+  ordersPrevPage.disabled = true;
+  ordersNextPage.disabled = true;
+  return loadOrders();
+}
+
+function loadOrders({ read, force = false, notify = false } = {}) {
+  const path = orderRequestPath();
+  // 仅合并在途的相同查询。写入完成前发出的 GET 即使地址相同也不能复用。
+  if (!force && pendingOrderRead?.path === path) {
+    pendingOrderRead.notify ||= notify;
+    return pendingOrderRead.promise;
+  }
+  cancelOrderRead();
+  // 首屏由导航接管预读及取消，翻页、筛选和刷新可独立中止。
+  const current = { path, controller: read ? null : new AbortController(), notify };
+  pendingOrderRead = current;
   ordersSummary.textContent = '正在读取订单…';
-  const payload = await request(orderRequestPath());
-  renderOrders(payload);
+  if (force) {
+    closeOrderMenu();
+    ordersState = [];
+    orderBody.innerHTML = '<tr><td colspan="11" class="ui-empty">正在读取订单…</td></tr>';
+  }
+  current.promise = updateOrderList(current, read);
+  return current.promise;
+}
+
+async function updateOrderList(current, read) {
+  try {
+    const payload = read
+      ? await read(current.path)
+      : await request(current.path, { signal: current.controller.signal });
+    if (current !== pendingOrderRead) return false;
+    closeOrderMenu();
+    renderOrders(payload);
+    if (current.notify) showNotice('订单数据已刷新');
+    return true;
+  } catch (error) {
+    if (current !== pendingOrderRead) return false;
+    if (read) throw error;
+    ordersSummary.textContent = '订单读取失败';
+    if (!ordersState.length) orderBody.innerHTML = '<tr><td colspan="11" class="ui-empty">无法加载订单</td></tr>';
+    if (error.message !== 'unauthorized') showNotice(error.message, 'error');
+    return false;
+  } finally {
+    if (current === pendingOrderRead) pendingOrderRead = null;
+  }
 }
 
 function closeOrderMenu() {
@@ -1165,7 +1233,7 @@ async function runOrderAction(order, action, body = {}) {
     body: JSON.stringify(body),
   });
   showNotice(response.message);
-  await load({ keepEditor: Boolean(activePluginCode) });
+  await loadOrders({ force: true });
 }
 
 function optionMarkup(field, selectedValue) {
@@ -1453,21 +1521,44 @@ function closePluginEditor() {
   activePluginCode = '';
 }
 
+async function refreshPluginRow(pluginCode, plugin) {
+  // 旧版 PUT 缺少权益状态，不能用残缺的行覆盖“已购买”筛选依据。
+  if (plugin?.code !== pluginCode || typeof plugin.licensed !== 'boolean'
+      || typeof plugin.installed !== 'boolean' || !pluginsState.some((row) => row.code === pluginCode)) {
+    await load({ keepEditor: true });
+    return;
+  }
+  pluginsState = pluginsState.map((row) => row.code === pluginCode ? plugin : row);
+  renderPlugins();
+}
+
+function updatePluginForm(previous, form) {
+  if (!previous || form?.code !== previous.code || !Array.isArray(form.fields)) return null;
+  // 表单只更新编辑器。动态字段以服务端为准，未重新传输的收款码沿用原预览。
+  const updated = {
+    ...form,
+    fields: form.fields.map((field) => {
+      if (field.type !== 'image' || field.value !== '__edgepay_asset_v1__') return field;
+      const image = previous.fields.find((item) => item.key === field.key && item.type === 'image');
+      return { ...field, value: image?.value ?? '' };
+    }),
+  };
+  pluginForms = pluginForms.map((candidate) => candidate.code === form.code ? updated : candidate);
+  return updated;
+}
+
 async function savePlugin(event) {
   event.preventDefault();
   const form = pluginForms.find((candidate) => candidate.code === activePluginCode);
   if (!form) return;
+  const sequence = pluginEditorSequence;
   const values = {};
   const data = new FormData(pluginForm);
   for (const field of form.fields) {
-    values[field.key] = field.type === 'multiselect' ? data.getAll(field.key) : (data.get(field.key) ?? '');
-  }
-  // 图片字段没改动就不回传真身：一张收款码一百多 KB，远端库上一来一回几十秒，
-  // 是插件保存超时的主要来源。服务端认 __edgepay_asset_v1__ 为"保留现值"。
-  for (const field of form.fields) {
-    if (field.type === 'image' && values[field.key] === String(field.value ?? '')) {
-      values[field.key] = '__edgepay_asset_v1__';
-    }
+    const value = field.type === 'multiselect' ? data.getAll(field.key) : (data.get(field.key) ?? '');
+    // PUT 只更新提交的字段。未改动的图片不发送，主动移除时仍明确发送空字符串。
+    if (field.type === 'image' && value === String(field.value ?? '')) continue;
+    values[field.key] = value;
   }
   const button = pluginForm.querySelector('button[type="submit"]');
   button.disabled = true;
@@ -1477,27 +1568,17 @@ async function savePlugin(event) {
     const response = await request('/admin/api/plugins', {
       method: 'PUT',
       body: JSON.stringify({
-        plugin_code: activePluginCode,
+        plugin_code: form.code,
         values,
         ...(instanceName ? { instance_name: instanceName.value } : {}),
       }),
     });
-    // 未改动的图片在服务端以占位符落盘（省一次几百 KB 的来回），响应表单里
-    // 自然拿不到真值；用提交前编辑器里的值把预览补回来。
-    const before = form.fields.filter((field) => field.type === 'image');
-    const mergedForm = {
-      ...response.form,
-      fields: response.form.fields.map((field) => {
-        const previous = before.find((candidate) => candidate.key === field.key);
-        return field.type === 'image' && previous && String(field.value ?? '') === '__edgepay_asset_v1__'
-          ? { ...field, value: previous.value }
-          : field;
-      }),
-    };
-    pluginForms = pluginForms.map((candidate) => candidate.code === activePluginCode ? mergedForm : candidate);
-    showNotice(`${response.form.name} 配置已保存`);
-    await load({ keepEditor: true });
-    renderPluginEditor(mergedForm);
+    await refreshPluginRow(form.code, response.plugin);
+    if (sequence !== pluginEditorSequence || form.code !== activePluginCode) return;
+    const updated = updatePluginForm(form, response.form);
+    if (!updated) return await openPluginEditor(form.code);
+    renderPluginEditor(updated);
+    showNotice(`${updated.name} 配置已保存`);
   } catch (error) {
     showNotice(error.message, 'error');
   } finally {
@@ -1580,21 +1661,9 @@ async function setPluginEnabled(pluginCode, enabled, input) {
       method: 'PUT',
       body: JSON.stringify({ plugin_code: pluginCode, enabled }),
     });
-    // 开关请求不带 values，服务端按骨架读配置：响应表单里的图片是占位符，
-    // 用旧表单的真值补回来，避免下次渲染收款码预览变成破图。
-    const mergedForm = previousForm ? {
-      ...response.form,
-      fields: response.form.fields.map((field) => {
-        const previous = (previousForm.fields ?? []).find((candidate) => candidate.key === field.key);
-        return field.type === 'image' && previous && String(field.value ?? '') === '__edgepay_asset_v1__'
-          ? { ...field, value: previous.value }
-          : field;
-      }),
-    } : response.form;
-    pluginForms = pluginForms.map((candidate) => candidate.code === pluginCode ? mergedForm : candidate);
-    pluginsState = pluginsState.map((candidate) => candidate.code === pluginCode ? response.plugin : candidate);
-    renderPlugins();
-    showNotice(`${response.plugin.name}已${enabled ? '启用' : '停用'}`);
+    await refreshPluginRow(pluginCode, response.plugin);
+    if (pluginForms.includes(previousForm)) updatePluginForm(previousForm, response.form);
+    showNotice(`${response.plugin?.name ?? pluginCode}已${enabled ? '启用' : '停用'}`);
   } catch (error) {
     input.checked = !enabled;
     input.disabled = false;
@@ -1664,9 +1733,12 @@ function renderKeys(keys = {}) {
   }
 }
 
-async function refreshKeys() {
-  const payload = await request('/admin/api/keys');
-  renderKeys(payload.keys);
+async function refreshKeys(keys) {
+  // 兼容只返回操作结果的旧服务器。当前 POST 已包含所有密钥的公开状态。
+  if (!KEY_CODES.every((code) => typeof keys?.[code]?.configured === 'boolean')) {
+    keys = (await request('/admin/api/keys')).keys;
+  }
+  renderKeys(keys);
 }
 
 async function rotateKey(code, button) {
@@ -1684,11 +1756,10 @@ async function rotateKey(code, button) {
       ? `请在 ${dateTime(payload.result.previous_valid_until)} 前更新所有 ePay 调用端。`
       : `请在 ${dateTime(payload.result.previous_valid_until)} 前更新 Docker Watcher 的 TRANSPORT_KEY 并重启容器。`;
     keyResultDialog.showModal();
-    await refreshKeys();
+    await refreshKeys(payload.keys);
   } catch (error) {
-    showNotice(error.message, 'error');
-  } finally {
     button.disabled = false;
+    showNotice(error.message, 'error');
   }
 }
 
@@ -1696,16 +1767,15 @@ async function revokePreviousKey(code, button) {
   if (!confirm('确认立即撤销旧密钥？仍使用旧密钥的调用端会马上失败。')) return;
   button.disabled = true;
   try {
-    await request('/admin/api/keys', {
+    const payload = await request('/admin/api/keys', {
       method: 'POST',
       body: JSON.stringify({ action: 'revoke_previous', key: code }),
     });
-    await refreshKeys();
+    await refreshKeys(payload.keys);
     showNotice('旧密钥已撤销');
   } catch (error) {
-    showNotice(error.message, 'error');
-  } finally {
     button.disabled = false;
+    showNotice(error.message, 'error');
   }
 }
 
@@ -1747,7 +1817,10 @@ async function load({ keepEditor = false } = {}) {
   const initial = window.edgepayInitialRead;
   delete window.edgepayInitialRead;
   const read = (path) => {
-    if (initial && initial.path !== path) initial.controller.abort();
+    if (initial && initial.path !== path) {
+      clearTimeout(initial.timeout);
+      initial.controller.abort();
+    }
     return request(path, { signal, initial: initial?.path === path ? initial : null });
   };
   try {
@@ -1774,7 +1847,7 @@ async function load({ keepEditor = false } = {}) {
       const alerts = await read('/admin/api/alerts');
       renderAlertConfig(alerts.config);
     } else if (activeAdminSection === 'orders') {
-      renderOrders(await read(orderRequestPath()));
+      if (!await loadOrders({ read })) return;
     } else if (activeAdminSection === 'keys') {
       const keys = await read('/admin/api/keys');
       renderKeys(keys.keys);
@@ -1955,7 +2028,7 @@ orderDetailBody.addEventListener('click', async (event) => {
     });
     orderDetailDialog.close();
     showNotice(payload.message);
-    await loadOrders();
+    await loadOrders({ force: true });
   } catch (error) {
     deleteButton.disabled = false;
     showNotice(error.message, 'error');
@@ -2039,15 +2112,8 @@ pluginReceiptDiscoveryTable.addEventListener('click', (event) => {
   if (button) fillReceiptIdentifiers(Number(button.dataset.fillReceiptRecord));
 });
 document.querySelector('#save-channels').addEventListener('click', saveChannels);
-document.querySelector('#refresh').addEventListener('click', async () => {
-  try {
-    await loadOrders();
-    showNotice('订单数据已刷新');
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
-});
-orderFilters.addEventListener('submit', async (event) => {
+document.querySelector('#refresh').addEventListener('click', () => loadOrders({ notify: true }));
+orderFilters.addEventListener('submit', (event) => {
   event.preventDefault();
   const data = new FormData(orderFilters);
   orderQuery.search_field = String(data.get('search_field') || 'all');
@@ -2055,55 +2121,26 @@ orderFilters.addEventListener('submit', async (event) => {
   orderQuery.plugin_code = String(data.get('plugin_code') || '');
   orderQuery.status = String(data.get('status') || '');
   orderQuery.callback_status = String(data.get('callback_status') || '');
-  orderQuery.page = 1;
-  try {
-    await loadOrders();
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
+  return loadFirstOrderPage();
 });
-document.querySelector('#order-filter-reset').addEventListener('click', async () => {
+document.querySelector('#order-filter-reset').addEventListener('click', () => {
   orderFilters.reset();
-  Object.assign(orderQuery, {
-    page: 1,
-    search_field: 'all',
-    keyword: '',
-    plugin_code: '',
-    status: '',
-    callback_status: '',
-  });
-  try {
-    await loadOrders();
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
+  Object.assign(orderQuery, defaultOrderQuery, { page_size: orderQuery.page_size });
+  return loadFirstOrderPage();
 });
-ordersPrevPage.addEventListener('click', async () => {
-  if (orderPagination.page <= 1) return;
+ordersPrevPage.addEventListener('click', () => {
+  if (ordersPrevPage.disabled || orderPagination.page <= 1) return;
   orderQuery.page = orderPagination.page - 1;
-  try {
-    await loadOrders();
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
+  return loadOrders();
 });
-ordersNextPage.addEventListener('click', async () => {
-  if (orderPagination.page >= orderPagination.pageCount) return;
+ordersNextPage.addEventListener('click', () => {
+  if (ordersNextPage.disabled || orderPagination.page >= orderPagination.pageCount) return;
   orderQuery.page = orderPagination.page + 1;
-  try {
-    await loadOrders();
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
+  return loadOrders();
 });
-ordersPageSize.addEventListener('change', async () => {
+ordersPageSize.addEventListener('change', () => {
   orderQuery.page_size = Number(ordersPageSize.value);
-  orderQuery.page = 1;
-  try {
-    await loadOrders();
-  } catch (error) {
-    showNotice(error.message, 'error');
-  }
+  return loadFirstOrderPage();
 });
 document.querySelectorAll('[data-close-order-detail]').forEach((button) => {
   button.addEventListener('click', () => orderDetailDialog.close());
@@ -2280,6 +2317,7 @@ function leaveAdminSection() {
     channelTestRecords.replaceChildren();
     Object.assign(channelQuery, { keyword: '', status: '' });
   } else if (activeAdminSection === 'orders') {
+    cancelOrderRead();
     closeOrderMenu();
     ordersState = [];
     activeOrderAction = null;
