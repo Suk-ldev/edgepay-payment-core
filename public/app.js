@@ -226,16 +226,16 @@ function showNotice(message, state = 'ok') {
   noticeTimer = setTimeout(() => notice.classList.remove('visible'), 3200);
 }
 
-async function request(path, { signal, ...options } = {}) {
+async function request(path, { signal, initial, ...options } = {}) {
   // 只中止离开栏目时仍在等待的首屏读取和轮询，写操作及其后续刷新沿用原生页面导航。
   const action = !signal && path !== '/admin/api/version';
   if (action) pendingActions += 1;
-  const controller = new AbortController();
+  const controller = initial?.controller ?? new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(abort, 45_000);
   try {
-    const response = await fetch(path, {
+    const response = initial ? await initial.response : await fetch(path, {
       credentials: 'same-origin',
       signal: controller.signal,
       ...options,
@@ -245,14 +245,18 @@ async function request(path, { signal, ...options } = {}) {
       },
     });
     if (signal?.aborted) throw signal.reason;
+    if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
+    // 提前读取遇到网络错误或网关故障时退回普通 GET 一次。鉴权失败和主动切页不重试。
+    if (initial && (!response || response.status >= 500)) return request(path, { signal });
     if (response.status === 401) {
       location.replace('/admin/login');
       throw new Error('unauthorized');
     }
-    const payload = await response.json().catch(() => ({}));
+    const payload = await response.json().catch(() => null);
     if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
-    if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
-    return payload;
+    if (!response.ok) throw new Error(payload?.error || `HTTP ${response.status}`);
+    if (initial && payload === null) return request(path, { signal });
+    return payload ?? {};
   } catch (error) {
     if (signal?.aborted) throw error;
     if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
@@ -439,8 +443,88 @@ function setImageUploadValue(container, value, previewFallback = '') {
   const input = container.querySelector('input[type="hidden"]');
   const image = container.querySelector('.ui-image-preview img');
   input.value = normalized;
-  image.src = normalized || previewFallback;
-  image.closest('.ui-image-preview').classList.toggle('empty', !image.src);
+  const preview = normalized || previewFallback;
+  if (preview) image.src = preview;
+  else image.removeAttribute('src');
+  image.hidden = false;
+  image.closest('.ui-image-preview').classList.toggle('empty', !preview);
+  const retry = container.querySelector('[data-retry-preview]');
+  if (retry) retry.hidden = true;
+}
+
+const SITE_IMAGE_KEYS = ['contact_avatar_image', 'contact_qrcode_image'];
+let siteImages;
+
+function stopSitePreviews() {
+  siteImages?.observer?.disconnect();
+  siteImages?.controller?.abort();
+}
+
+function editImage(container, value) {
+  if (siteImages && siteForm.contains(container)) {
+    const key = container.dataset.imageUpload;
+    siteImages.edits.set(key, value);
+    // 只让尚未编辑的字段接收慢请求的返回值。
+    siteImages.pending.delete(key);
+    if (!siteImages.pending.size) stopSitePreviews();
+  }
+  setImageUploadValue(container, value, container.dataset.imageKind === 'avatar' ? '/contact/default-avatar.png' : '');
+}
+
+function showPreviewStatus(container, failed = false) {
+  container.querySelector('.ui-image-preview img').hidden = true;
+  container.querySelector('.ui-image-preview').classList.remove('empty');
+  const retry = container.querySelector('[data-retry-preview]');
+  retry.hidden = false;
+  retry.disabled = !failed;
+  retry.textContent = failed ? '重试预览' : '读取中…';
+}
+
+async function loadSitePreviews(state) {
+  if (!state || state !== siteImages || state.controller || !state.pending.size) return;
+  state.observer?.disconnect();
+  state.controller = new AbortController();
+  for (const container of state.pending.values()) showPreviewStatus(container);
+  try {
+    const { config } = await request('/admin/api/site?view=images', { signal: state.controller.signal });
+    if (state !== siteImages || state.controller.signal.aborted) return;
+    for (const [key, container] of state.pending) {
+      if (typeof config?.[key] !== 'string') throw new Error('图片响应不完整');
+      setImageUploadValue(container, config[key], key === 'contact_avatar_image' ? '/contact/default-avatar.png' : '');
+      state.pending.delete(key);
+    }
+  } catch (error) {
+    if (state !== siteImages || state.controller.signal.aborted || error.message === 'unauthorized') return;
+    for (const container of state.pending.values()) showPreviewStatus(container, true);
+    showNotice('预览读取失败，未修改的图片仍会保留', 'error');
+  } finally {
+    state.controller = null;
+  }
+}
+
+function initSiteImages({ config, contact_images: available }) {
+  if (!config) throw new Error('收银台配置读取失败');
+  stopSitePreviews();
+  const state = { pending: new Map(), edits: new Map(), legacy: !available };
+  siteImages = state;
+  for (const key of SITE_IMAGE_KEYS) {
+    const container = siteForm.querySelector(`[data-image-upload="${key}"]`);
+    if (available?.[key] && !Object.hasOwn(config, key)) {
+      state.pending.set(key, container);
+      showPreviewStatus(container);
+    } else {
+      setImageUploadValue(container, config[key], key === 'contact_avatar_image' ? '/contact/default-avatar.png' : '');
+    }
+  }
+  if (!state.pending.size) return;
+  if (typeof IntersectionObserver !== 'function') {
+    loadSitePreviews(state);
+    return;
+  }
+  state.observer = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) loadSitePreviews(state);
+  });
+  for (const container of state.pending.values()) state.observer.observe(container);
 }
 
 function renderSiteConfig(
@@ -463,15 +547,6 @@ function renderSiteConfig(
   document.querySelector('#site-contact-qr-label').value = String(config?.contact_qr_label ?? '手机微信扫码添加好友');
   document.querySelector('#site-contact-url').value = contactUrl;
   document.querySelector('#site-contact-open').href = contactUrl;
-  setImageUploadValue(
-    siteForm.querySelector('[data-image-upload="contact_avatar_image"]'),
-    config?.contact_avatar_image,
-    '/contact/default-avatar.png',
-  );
-  setImageUploadValue(
-    siteForm.querySelector('[data-image-upload="contact_qrcode_image"]'),
-    config?.contact_qrcode_image,
-  );
 }
 
 function renderDocUrls() {
@@ -493,12 +568,18 @@ function renderDocUrls() {
 
 async function saveSiteConfig(event) {
   event.preventDefault();
+  if (!siteImages) return;
   const button = document.querySelector('#save-site');
   const data = new FormData(siteForm);
+  // 旧 Worker 忽略 view 参数并返回完整配置，保存时需要原样带回两张图。
+  // 新接口只发用户明确改动的字段。空字符串专用于“移除”或“恢复默认”。
+  const images = siteImages.legacy
+    ? Object.fromEntries(SITE_IMAGE_KEYS.map((key) => [key, data.get(key)]))
+    : Object.fromEntries(siteImages.edits);
   button.disabled = true;
   button.textContent = '正在保存…';
   try {
-    const response = await request('/admin/api/site', {
+    const response = await request('/admin/api/site?view=summary', {
       method: 'PUT',
       body: JSON.stringify({
         merchant_name: data.get('merchant_name'),
@@ -507,10 +588,13 @@ async function saveSiteConfig(event) {
         contact_enabled: data.get('contact_enabled') === 'on',
         contact_title: data.get('contact_title'),
         contact_qr_label: data.get('contact_qr_label'),
-        contact_avatar_image: data.get('contact_avatar_image'),
-        contact_qrcode_image: data.get('contact_qrcode_image'),
+        ...images,
       }),
     });
+    if (!response.config) throw new Error('收银台配置保存结果不完整，请刷新后确认');
+    for (const [key, value] of Object.entries(images)) {
+      if (siteImages.edits.get(key) === value) siteImages.edits.delete(key);
+    }
     renderSiteConfig(response.config, response.contact_url, response.poll_trigger_url, response.platform, response.tick_trigger_url);
     showNotice('收银台设置已保存');
   } catch (error) {
@@ -1199,7 +1283,7 @@ async function handleImageFile(input) {
   uploadButton.textContent = '处理中…';
   try {
     const value = await imageFileToDataUrl(file, container.dataset.imageKind || 'qrcode');
-    setImageUploadValue(container, value);
+    editImage(container, value);
     showNotice('图片已载入，保存配置后生效');
   } catch (error) {
     showNotice(error.message, 'error');
@@ -1660,14 +1744,20 @@ function applyAdminSection() {
 
 async function load({ keepEditor = false } = {}) {
   const signal = navigation?.signal;
-  const read = (path) => request(path, { signal });
+  const initial = window.edgepayInitialRead;
+  delete window.edgepayInitialRead;
+  const read = (path) => {
+    if (initial && initial.path !== path) initial.controller.abort();
+    return request(path, { signal, initial: initial?.path === path ? initial : null });
+  };
   try {
     if (activeAdminSection === 'status') {
       renderSystemStatus(await read('/admin/api/system-status'));
     } else if (activeAdminSection === 'site' || activeAdminSection === 'docs') {
-      const site = await read(activeAdminSection === 'docs' ? '/admin/api/site?view=docs' : '/admin/api/site');
+      const site = await read(activeAdminSection === 'docs' ? '/admin/api/site?view=docs' : '/admin/api/site?view=summary');
       renderSiteConfig(site.config, site.contact_url, site.poll_trigger_url, site.platform, site.tick_trigger_url);
       if (activeAdminSection === 'docs') renderPluginDocs(site.plugin_docs ?? []);
+      else initSiteImages(site);
     } else if (activeAdminSection === 'plugins') {
       const plugins = await read('/admin/api/plugins?view=summary&docs=0');
       if (!keepEditor) pluginForms = [];
@@ -1751,6 +1841,10 @@ function bindFilters(form, query, refresh) {
 bindFilters(pluginFilters, pluginQuery, renderPlugins);
 bindFilters(channelFilters, channelQuery, applyChannelFilters);
 document.addEventListener('click', (event) => {
+  if (event.target.closest('[data-retry-preview]')) {
+    loadSitePreviews(siteImages);
+    return;
+  }
   const uploadButton = event.target.closest('[data-upload-image]');
   if (uploadButton) {
     uploadButton.closest('[data-image-upload]').querySelector('input[type="file"]').click();
@@ -1759,8 +1853,7 @@ document.addEventListener('click', (event) => {
   const removeButton = event.target.closest('[data-remove-image]');
   if (removeButton) {
     const container = removeButton.closest('[data-image-upload]');
-    const fallback = container.dataset.imageKind === 'avatar' ? '/contact/default-avatar.png' : '';
-    setImageUploadValue(container, '', fallback);
+    editImage(container, '');
     showNotice('图片已移除，保存配置后生效');
     return;
   }
@@ -2199,6 +2292,8 @@ function leaveAdminSection() {
   } else if (activeAdminSection === 'keys') {
     document.querySelector('#key-result-value').value = '';
   } else if (activeAdminSection === 'site' || activeAdminSection === 'docs') {
+    stopSitePreviews();
+    siteImages = null;
     pollTriggerUrl = '';
     tickTriggerUrl = '';
     for (const input of siteForm.querySelectorAll('input[type="hidden"]')) input.value = '';

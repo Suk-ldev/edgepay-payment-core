@@ -187,3 +187,22 @@ test('claimEncryptedJsonSetting：并发的首个请求最终都拿到同一份'
   assert.equal(new Set(results.map((value) => value.id)).size, 1, JSON.stringify(results));
   assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM runtime_settings').get().n, 1);
 });
+
+test('同一请求的并行读取合并，写入之后才完成的旧查询不能覆盖新值', async () => {
+  const key = 'parallel-read';
+  const secret = crypto.randomUUID();
+  const delayed = Promise.withResolvers();
+  const env = countingSettingsEnv();
+  const prepare = env.DB.prepare;
+  env.DB.prepare = (sql) => sql.includes('SELECT') ? {
+    bind: () => ({ first() { env.reads += 1; return delayed.promise; } }),
+  } : prepare(sql);
+  const read = () => readEncryptedJsonSetting(env, key, secret, null);
+  const results = Promise.all([read(), read(), read()]);
+  assert.equal(env.reads, 1);
+  await writeEncryptedJsonSetting(env, key, secret, { value: '新' });
+  delayed.resolve(null);
+  assert.deepEqual(await results, [null, null, null]);
+  assert.deepEqual(await read(), { value: '新' });
+  assert.equal(env.reads, 1);
+});

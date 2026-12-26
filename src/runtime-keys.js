@@ -1,3 +1,4 @@
+import { databaseCacheKey } from './core/server-timing.js';
 import { readEncryptedJsonSetting, writeEncryptedJsonSetting } from './runtime-settings.js';
 
 const SETTING_KEY = 'security_keys';
@@ -38,7 +39,7 @@ function normalizedSlot(value, fallback) {
 }
 
 async function readStore(env) {
-  const database = env.DB;
+  const database = databaseCacheKey(env.DB);
   if (database && typeof database === 'object') {
     const cached = storeCache.get(database);
     if (cached?.expires_at > Date.now()) return cached.value;
@@ -51,7 +52,7 @@ async function readStore(env) {
 }
 
 function cacheStore(env, value) {
-  const database = env.DB;
+  const database = databaseCacheKey(env.DB);
   if (database && typeof database === 'object') {
     storeCache.set(database, { value, expires_at: Date.now() + CACHE_MILLISECONDS });
   }

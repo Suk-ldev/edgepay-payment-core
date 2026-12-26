@@ -5,6 +5,27 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f3f7fc" />
     <title>EdgePay · 管理后台</title>
+    <script>
+      // 在样式表之前启动本页的唯一一次读取。app.js 接管这次请求及其取消、超时处理。
+      (() => {
+        const section = location.pathname.replace(/^\/admin\/?/u, '').replace(/\/+$/u, '') || 'site';
+        const routes = {
+          site: 'site?view=summary',
+          docs: 'site?view=docs',
+          plugins: 'plugins?view=summary&docs=0',
+          orders: 'orders?page=1&page_size=20&search_field=all',
+          status: 'system-status',
+          alerts: 'alerts',
+          channels: 'channels',
+          keys: 'keys',
+        };
+        if (!Object.hasOwn(routes, section)) return;
+        const path = '/admin/api/' + routes[section];
+        const controller = new AbortController();
+        const response = fetch(path, { credentials: 'same-origin', signal: controller.signal }).catch(() => null);
+        window.edgepayInitialRead = { path, controller, response };
+      })();
+    </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
     <script type="module" src="/app.js"></script>
@@ -92,7 +113,7 @@
                 <div class="ui-config-field">
                   <span>客服头像</span>
                   <div class="ui-image-upload" data-image-upload="contact_avatar_image" data-image-kind="avatar">
-                    <div class="ui-image-preview ui-avatar-preview"><img alt="客服头像预览" /></div>
+                    <div class="ui-image-preview ui-avatar-preview"><img alt="客服头像预览" /><button type="button" data-retry-preview hidden>重试预览</button></div>
                     <input name="contact_avatar_image" type="hidden" />
                     <input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" />
                     <div><button type="button" data-upload-image>上传头像</button><button type="button" data-remove-image>恢复默认</button></div>
@@ -102,7 +123,7 @@
                 <div class="ui-config-field">
                   <span>客服二维码</span>
                   <div class="ui-image-upload" data-image-upload="contact_qrcode_image" data-image-kind="qrcode">
-                    <div class="ui-image-preview ui-qrcode-preview"><img alt="客服二维码预览" /></div>
+                    <div class="ui-image-preview ui-qrcode-preview"><img alt="客服二维码预览" /><button type="button" data-retry-preview hidden>重试预览</button></div>
                     <input name="contact_qrcode_image" type="hidden" />
                     <input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" />
                     <div><button type="button" data-upload-image>上传二维码</button><button type="button" data-remove-image>移除</button></div>

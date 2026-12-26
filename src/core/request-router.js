@@ -25,7 +25,8 @@ import {
   selectPersonalReceipt, verifyStaticPollToken, verifyWatcherSnapshotRequest, watcherRecords,
 } from '../receipt-plugins.js';
 import {
-  readCachedPlainJsonSetting, readEncryptedJsonSetting, readPlainJsonSetting, writeEncryptedJsonSetting,
+  patchSiteSummary, readCachedPlainJsonSetting, readEncryptedJsonSetting, readPlainJsonSetting, readSiteSummary,
+  writeEncryptedJsonSetting,
   writePlainJsonSetting,
 } from '../runtime-settings.js';
 import {
@@ -65,6 +66,7 @@ import {
 import { emitAlert, clearAlert, mergeAlertConfig, publicAlertConfig, readAlertConfig, writeAlertConfig, deliverAlert } from '../alerts.js';
 import { pluginContext } from './plugin-context.js';
 import { runtimeOf, withRuntime } from './runtime-env.js';
+import { timeDatabase, withServerTiming } from './server-timing.js';
 import {
   INSTANCE_NAME_KEY, adminPluginForms, configForPlugin, missingPluginFields, pluginCodesWithInstances,
   pluginDisplayName, pluginEnabled, publicPluginList,
@@ -439,7 +441,7 @@ export function normalizeSiteConfig(value = {}) {
   };
 }
 
-async function runtimeSiteConfig(env) {
+function siteConfigWithDefaults(env, stored) {
   const fallback = normalizeSiteConfig({
     merchant_name: env.MERCHANT_NAME ?? DEFAULT_SITE_CONFIG.merchant_name,
     order_expire_minutes: env.ORDER_EXPIRE_MINUTES ?? DEFAULT_SITE_CONFIG.order_expire_minutes,
@@ -450,12 +452,29 @@ async function runtimeSiteConfig(env) {
     contact_avatar_image: env.CONTACT_AVATAR_IMAGE ?? DEFAULT_SITE_CONFIG.contact_avatar_image,
     contact_qrcode_image: env.CONTACT_QRCODE_IMAGE ?? DEFAULT_SITE_CONFIG.contact_qrcode_image,
   });
-  const stored = await readCachedPlainJsonSetting(env, 'site_config', fallback);
   const normalized = normalizeSiteConfig({ ...fallback, ...(stored ?? {}) });
   if (normalized.contact_qrcode_image === '/contact/default-qrcode.png') {
     normalized.contact_qrcode_image = '';
   }
   return normalized;
+}
+
+function siteSummary(env, row) {
+  const { contact_avatar_image: avatar, contact_qrcode_image: qrcode, ...config } =
+    siteConfigWithDefaults(env, row.values);
+  return {
+    config,
+    contact_images: {
+      contact_avatar_image: Boolean(row.hasAvatar ?? avatar),
+      contact_qrcode_image: Boolean(row.hasQrcode ?? qrcode),
+    },
+  };
+}
+
+// 首页、下单和收银台不使用客服图片。只有客服页、后台预览及旧版完整读取需要它们。
+async function runtimeSiteConfig(env, { images = false } = {}) {
+  if (images) return siteConfigWithDefaults(env, await readCachedPlainJsonSetting(env, 'site_config', null));
+  return siteSummary(env, await readSiteSummary(env)).config;
 }
 
 function expiringAt(seconds) {
@@ -468,13 +487,15 @@ function createPaymentNo() {
   return `p_${crypto.randomUUID().replaceAll('-', '').slice(0, 30)}`;
 }
 
-async function activeReceiptPayments(env, pluginCode) {
-  await expireDuePayments(env);
+async function activeReceiptPayments(env, plugin) {
+  // 到期条件已经排除未被定时任务置为 EXPIRED 的订单。通用收款码只看金额和备注，
+  // 自定义 prepareReceipt 仍能取得原有的完整订单。
+  const activeColumns = plugin.prepareReceipt ? '*' : 'metadata_json';
   const { results } = await env.DB.prepare(`
-    SELECT * FROM payment_attempts
+    SELECT ${activeColumns} FROM payment_attempts
     WHERE plugin_code = ? AND status = 'PAYING' AND expires_at > ?
     ORDER BY created_at ASC
-  `).bind(pluginCode, timestamp()).all();
+  `).bind(plugin.manifest.code, timestamp()).all();
   return results.map((payment) => ({ ...payment, metadata: parseJson(payment.metadata_json) }));
 }
 
@@ -495,9 +516,17 @@ function configuredReceiptImage(config) {
 async function presentationForPayer(env, pluginCode, presentation) {
   const payParams = presentation?.pay_params;
   if (payParams?.qrcode_image !== ASSET_VALUE_MARKER) return presentation;
-  const config = configForPlugin(await runtimePluginConfigWithAssets(env, pluginCode), pluginCode);
+  // 只还原付款人要看的这一张图。兼容旧版内联图片，配置已删除时也不能读到孤立资产。
+  const config = configForPlugin(await runtimePluginConfig(env), pluginCode);
+  let receiptImage = config.receipt_qrcode_image;
+  if (receiptImage === ASSET_VALUE_MARKER) {
+    const asset = await readEncryptedJsonSetting(
+      env, pluginAssetSettingKey(pluginCode, 'receipt_qrcode_image'), settingsEncryptionSecret(env), null,
+    );
+    receiptImage = typeof asset?.value === 'string' ? asset.value : '';
+  }
   const { qrcode_image: _marker, ...rest } = payParams;
-  const image = configuredReceiptImage(config);
+  const image = configuredReceiptImage({ receipt_qrcode_image: receiptImage });
   return { ...presentation, pay_params: image ? { ...rest, qrcode_image: image } : rest };
 }
 
@@ -516,11 +545,13 @@ function uniqueRemarkCode(active) {
 }
 
 async function receiptPresentation(env, plugin, config, amountFen, expiresAt, payType, paymentNo) {
-  const activePayments = await activeReceiptPayments(env, plugin.manifest.code);
+  const [activePayments, state] = await Promise.all([
+    activeReceiptPayments(env, plugin),
+    plugin.prepareReceipt ? readPollerState(env, plugin) : null,
+  ]);
   // 有自己收款形态的插件（例如链上地址池、付呗收款单）自行生成展示；
   // 返回 null 表示当前配置下仍用下面这套通用收款码。
   if (plugin.prepareReceipt) {
-    const state = await readPollerState(env, plugin);
     const prepared = await plugin.prepareReceipt(callContext(env, {
       config, amountFen, expiresAt, payType, activePayments, paymentNo, state, fetchImpl: null,
     }));
@@ -707,13 +738,14 @@ async function pluginSetup(env, fields, channel, paymentNo) {
   // 收银台要把收款码渲染出来，得补水；但一次只渲染这一个插件的那一张，
   // 没必要连带解开其它插件的图片。
   const [allConfig, siteConfig] = await Promise.all([
-    runtimePluginConfigWithAssets(env, channel.plugin_code), runtimeSiteConfig(env),
+    runtimePluginConfigWithAssets(env, channel.plugin_code),
+    channel.order_expire_minutes == null ? runtimeSiteConfig(env) : null,
   ]);
   if (!pluginEnabled(registry, allConfig, plugin.manifest.code)) throw new Error(`${plugin.manifest.name}已停用`);
   const config = configForPlugin(allConfig, plugin.manifest.code);
   const missing = missingPluginFields(registry, allConfig, plugin.manifest.code);
   if (missing.length) throw new Error(`${plugin.manifest.name}缺少原配置字段：${missing.join('、')}`);
-  const expireMinutes = channelExpireMinutes(channel, siteConfig.order_expire_minutes);
+  const expireMinutes = channelExpireMinutes(channel, siteConfig?.order_expire_minutes);
   const expiresAt = expiringAt(expireMinutes * 60);
   const receiptSetup = plugin.manifest.mode === 'channel-notify'
     ? await receiptPresentation(env, plugin, config, fields.amountFen, expiresAt, fields.type, paymentNo)
@@ -722,23 +754,35 @@ async function pluginSetup(env, fields, channel, paymentNo) {
 }
 
 async function completeDirectPresentation(request, env, setup, fields, paymentNo, metadata) {
+  // 监听型展示已经随新单或草稿激活一次写完，只有直连渠道需要补写上游返回值。
   if (setup.plugin.manifest.mode !== 'direct') return metadata;
-  const providerPresentation = await createDirectPresentation(
-    request,
-    env,
-    setup.plugin,
-    setup.config,
-    fields,
-    paymentNo,
-    setup.expiresAt,
-  );
-  return {
-    ...metadata,
-    presentation: providerPresentation,
-    provider_order_no: String(providerPresentation.chan_order_no ?? ''),
-    provider_trade_no: String(providerPresentation.chan_trade_no ?? ''),
-    provider_callback_url: providerCallbackUrl(request, env, paymentNo),
-  };
+  try {
+    const providerPresentation = await createDirectPresentation(
+      request, env, setup.plugin, setup.config, fields, paymentNo, setup.expiresAt,
+    );
+    metadata = {
+      ...metadata,
+      presentation: providerPresentation,
+      provider_order_no: String(providerPresentation.chan_order_no ?? ''),
+      provider_trade_no: String(providerPresentation.chan_trade_no ?? ''),
+      provider_callback_url: providerCallbackUrl(request, env, paymentNo),
+    };
+    await env.DB.prepare(`
+      UPDATE payment_attempts SET provider_trade_no = ?, metadata_json = ?, updated_at = ?
+      WHERE payment_no = ? AND status = 'PAYING'
+    `).bind(
+      String(metadata.provider_trade_no || metadata.provider_order_no || ''),
+      JSON.stringify(metadata), timestamp(), paymentNo,
+    ).run();
+    return metadata;
+  } catch (error) {
+    metadata.provider_error = String(error.message ?? error).slice(0, 500);
+    await env.DB.prepare(`
+      UPDATE payment_attempts SET status = 'FAILED', metadata_json = ?, updated_at = ?
+      WHERE payment_no = ? AND status = 'PAYING'
+    `).bind(JSON.stringify(metadata), timestamp(), paymentNo).run();
+    throw error;
+  }
 }
 
 async function activateCashierAttempt(request, env, fields, channel, existing, metadataOverrides = {}) {
@@ -786,45 +830,25 @@ async function activateCashierAttempt(request, env, fields, channel, existing, m
   delete metadata.provider_result;
 
   const activatedAt = timestamp();
-  await env.DB.prepare(`
+  const activated = await env.DB.prepare(`
     UPDATE payment_attempts
     SET plugin_code = ?, status = 'PAYING', provider_trade_no = '', paid_at = NULL,
         expires_at = ?, metadata_json = ?, updated_at = ?
-    WHERE payment_no = ? AND status <> 'PAID'
+    WHERE payment_no = ? AND status = ? AND plugin_code = ? AND updated_at = ?
   `).bind(
     setup.plugin.manifest.code,
     setup.expiresAt,
     JSON.stringify(metadata),
     activatedAt,
     existing.payment_no,
+    existing.status,
+    existing.plugin_code,
+    existing.updated_at,
   ).run();
 
-  try {
-    metadata = await completeDirectPresentation(
-      request,
-      env,
-      setup,
-      fields,
-      existing.payment_no,
-      metadata,
-    );
-    await env.DB.prepare(`
-      UPDATE payment_attempts SET provider_trade_no = ?, metadata_json = ?, updated_at = ?
-      WHERE payment_no = ? AND status = 'PAYING'
-    `).bind(
-      String(metadata.provider_trade_no || metadata.provider_order_no || ''),
-      JSON.stringify(metadata),
-      timestamp(),
-      existing.payment_no,
-    ).run();
-  } catch (error) {
-    metadata.provider_error = String(error.message ?? error).slice(0, 500);
-    await env.DB.prepare(`
-      UPDATE payment_attempts SET status = 'FAILED', metadata_json = ?, updated_at = ?
-      WHERE payment_no = ? AND status = 'PAYING'
-    `).bind(JSON.stringify(metadata), timestamp(), existing.payment_no).run();
-    throw error;
-  }
+  // 读出订单后可能已收到回调或被另一次确认激活。只有成功改写该版本的请求才能向上游下单。
+  if (activated.meta?.changes !== 1) throw new Error('订单状态已变化，请刷新后重试');
+  metadata = await completeDirectPresentation(request, env, setup, fields, existing.payment_no, metadata);
 
   return {
     payment: {
@@ -877,25 +901,7 @@ async function createPaymentAttempt(request, env, fields, channel, metadataOverr
     createdAt,
   ).run();
 
-  if (setup.plugin.manifest.mode === 'direct') {
-    try {
-      metadata = await completeDirectPresentation(request, env, setup, fields, paymentNo, metadata);
-      await env.DB.prepare(`
-        UPDATE payment_attempts SET provider_trade_no = ?, metadata_json = ?, updated_at = ?
-        WHERE payment_no = ? AND status = 'PAYING'
-      `).bind(
-        String(metadata.provider_trade_no || metadata.provider_order_no || ''),
-        JSON.stringify(metadata), timestamp(), paymentNo,
-      ).run();
-    } catch (error) {
-      metadata.provider_error = String(error.message ?? error).slice(0, 500);
-      await env.DB.prepare(`
-        UPDATE payment_attempts SET status = 'FAILED', metadata_json = ?, updated_at = ?
-        WHERE payment_no = ? AND status = 'PAYING'
-      `).bind(JSON.stringify(metadata), timestamp(), paymentNo).run();
-      throw error;
-    }
-  }
+  metadata = await completeDirectPresentation(request, env, setup, fields, paymentNo, metadata);
 
   return {
     payment: {
@@ -913,18 +919,6 @@ async function createPaymentAttempt(request, env, fields, channel, metadataOverr
 }
 
 async function createCashierDraft(env, fields) {
-  await expireDuePayments(env);
-  const existing = await env.DB.prepare(
-    'SELECT * FROM payment_attempts WHERE external_order_no = ?',
-  ).bind(fields.outTradeNo).first();
-  if (existing) {
-    return {
-      payment: existing,
-      metadata: parseJson(existing.metadata_json),
-      duplicate: true,
-      cashier: true,
-    };
-  }
   const paymentNo = createPaymentNo();
   const createdAt = timestamp();
   const siteConfig = await runtimeSiteConfig(env);
@@ -940,11 +934,14 @@ async function createCashierDraft(env, fields) {
     checkout_fields: fields,
     cashier_order: true,
   };
-  await env.DB.prepare(`
+  // 草稿不调用上游。用已有的商户单号唯一约束判重，新订单省一次读取，
+  // 同一单号并发提交时也不会替换原单、延长有效期或改写金额。
+  const inserted = await env.DB.prepare(`
     INSERT INTO payment_attempts (
       payment_no, external_order_no, plugin_code, expected_amount_fen, currency, status,
       notify_url, expires_at, metadata_json, created_at, updated_at
     ) VALUES (?, ?, 'cashier', ?, 'CNY', 'PENDING', ?, ?, ?, ?, ?)
+    ON CONFLICT(external_order_no) DO NOTHING
   `).bind(
     paymentNo,
     fields.outTradeNo,
@@ -955,6 +952,18 @@ async function createCashierDraft(env, fields) {
     createdAt,
     createdAt,
   ).run();
+  if (inserted.meta?.changes === 0) {
+    const existing = await env.DB.prepare(
+      'SELECT * FROM payment_attempts WHERE external_order_no = ?',
+    ).bind(fields.outTradeNo).first();
+    if (!existing) throw new Error('订单状态已变化，请刷新后重试');
+    return {
+      payment: existing,
+      metadata: parseJson(existing.metadata_json),
+      duplicate: true,
+      cashier: true,
+    };
+  }
   return {
     payment: {
       payment_no: paymentNo,
@@ -1059,7 +1068,6 @@ function ePayOrderRow(row, env) {
 
 async function epayApi(request, env) {
   try {
-    await expireDuePayments(env);
     const input = await readEpayPayload(request);
     assertEpayApiAccess(input, env);
     const act = String(input.act ?? '').toLowerCase();
@@ -1082,6 +1090,8 @@ async function epayApi(request, env) {
       return jsonResponse({ code: 1, msg: '查询订单成功！', data: results.map((row) => ePayOrderRow(row, env)) });
     }
     if (act === 'refund') {
+      // 普通查询只区分是否已付款，过期写入保留在退款操作和定时任务中。
+      await expireDuePayments(env);
       const refund = await performEpayRefund(env, input, await runtimePluginConfig(env));
       return jsonResponse({ code: 1, msg: '退款成功', ...refund });
     }
@@ -2774,7 +2784,6 @@ async function selectedCashierChannel(env, typeCode) {
 
 async function cashierConfirmApi(request, env) {
   try {
-    await expireDuePayments(env);
     const input = await readBoundedJson(request, EPAY_PAYLOAD_MAX_BYTES, '收银台确认请求体');
     const bizNo = String(input?.biz_no ?? '').trim();
     const typeCode = String(input?.type ?? '').trim();
@@ -2783,7 +2792,7 @@ async function cashierConfirmApi(request, env) {
       'SELECT * FROM payment_attempts WHERE external_order_no = ?',
     ).bind(bizNo).first();
     if (!existing) return cashierApiResponse('业务单不存在', 404);
-    if (['PAID', 'EXPIRED', 'CLOSED'].includes(existing.status) || Date.parse(existing.expires_at) <= Date.now()) {
+    if (['PAID', 'EXPIRED', 'CLOSED'].includes(effectivePaymentStatus(existing)) || Date.parse(existing.expires_at) <= Date.now()) {
       throw new Error(existing.status === 'PAID' ? '订单已经支付成功' : '订单已超时，不能继续支付');
     }
     const currentMetadata = parseJson(existing.metadata_json);
@@ -3461,10 +3470,34 @@ async function siteConfigApi(request, env) {
   const publicBaseUrl = String(env.PUBLIC_BASE_URL ?? new URL(request.url).origin);
   const contactUrl = new URL('/contact', publicBaseUrl).toString();
   const platform = deploymentPlatform(env);
+  const view = new URL(request.url).searchParams.get('view');
+  if (request.method === 'GET' && view === 'images') {
+    const { contact_avatar_image, contact_qrcode_image } = await runtimeSiteConfig(env, { images: true });
+    return jsonResponse({ config: { contact_avatar_image, contact_qrcode_image } });
+  }
+  if (view === 'summary') {
+    const urls = { contact_url: contactUrl, platform };
+    if (request.method === 'GET') {
+      return jsonResponse({ ...siteSummary(env, await readSiteSummary(env)), ...urls });
+    }
+    try {
+      assertAdminMutationRequest(request);
+      const body = await adminJsonBody(request);
+      const patch = normalizeSiteConfig(body);
+      // 缺省表示未修改，空字符串才表示明确清除。只写入验证过且实际提交的字段。
+      for (const key of Object.keys(patch)) {
+        if (!Object.hasOwn(body, key)) delete patch[key];
+      }
+      const row = await patchSiteSummary(env, patch);
+      return jsonResponse({ ok: true, ...siteSummary(env, row), ...urls });
+    } catch (error) {
+      return jsonResponse({ ok: false, error: String(error.message ?? error) }, errorHttpStatus(error));
+    }
+  }
   // 文档页只加载各入口地址和随安装包下发的文档，省去头像、二维码和收银台配置。
-  const includeConfig = request.method === 'GET' && new URL(request.url).searchParams.get('view') !== 'docs';
+  const includeConfig = request.method === 'GET' && view !== 'docs';
   const [keys, siteConfig] = await Promise.all([
-    withRuntimeKeys(env), includeConfig ? runtimeSiteConfig(env) : null,
+    withRuntimeKeys(env), includeConfig ? runtimeSiteConfig(env, { images: true }) : null,
   ]);
   // Makers 没有 Cron：给的是包含收款轮询在内的完整 tick 地址，用户只需要配这一个定时任务。
   const triggerUrl = (path) => {
@@ -3504,7 +3537,7 @@ async function siteConfigApi(request, env) {
 }
 
 async function contactConfigApi(env) {
-  const siteConfig = await runtimeSiteConfig(env);
+  const siteConfig = await runtimeSiteConfig(env, { images: true });
   return jsonResponse({ config: contactPublicConfig(siteConfig) });
 }
 
@@ -4140,11 +4173,18 @@ export function createHandlers(runtime) {
   const prepare = async (env) => withRuntime(await withRuntimeKeys(env), runtime);
   return {
     async fetch(request, env, ctx) {
-      try { return await route(request, withRuntime(env, runtime), ctx); }
-      catch (error) {
+      const startedAt = Date.now();
+      let db;
+      let response;
+      try {
+        const scoped = withRuntime(env, runtime);
+        db = timeDatabase(request, scoped);
+        response = await route(request, scoped, ctx);
+      } catch (error) {
         console.error('request_failed', { path: new URL(request.url).pathname, message: String(error.message ?? error) });
-        return jsonResponse({ error: 'internal_error' }, 500);
+        response = jsonResponse({ error: 'internal_error' }, 500);
       }
+      return withServerTiming(response, startedAt, db);
     },
     async scheduled(_controller, env, ctx) {
       ctx.waitUntil((async () => {
